@@ -1,0 +1,2537 @@
+<script>
+(function() {
+  'use strict';
+
+  var GAS_WEBAPP_URL = 'https://script.google.com/macros/s/AKfycbx08uoOHFdGKzuRfTrfcIXLRpDOJJ8WBmopzKiQ2LSSpD0TPRPPLxzrBfoOWld75tZJ/exec';
+  var STORAGE_TOKEN_KEY = 'THIDUA_GV_TOKEN_V1';
+  var MAX_BATCH_ROWS = 30;
+  var memoryToken = '';
+
+  var state = {
+    token: '',
+    user: null,
+    activeMainTab: 'score',
+    // Workspace (Nhập điểm)
+    ws: null,
+    selectedTargetMaGV: '',
+    myFilter: 'all',
+    savingPlus: false,
+    savingMinus: false,
+    // Report (Báo cáo)
+    rep: null,
+    repSubTab: 'teachers',
+    // Ranking (Xếp hạng)
+    rank: null,
+    // Admin
+    adm: null,
+    admSubTab: 'periods',
+    // Modal states
+    deleteTarget: null,
+    editTarget: null,
+    rankDetailMaGV: '',
+    lastCredsText: '',
+    confirmAction: null
+  };
+
+  /* ==========================================================================
+   * 1. TIỆN ÍCH CƠ BẢN & GỌI SERVER GAS
+   * ========================================================================== */
+
+  function $(id) { return document.getElementById(id); }
+
+  function saveToken(token) {
+    memoryToken = token || '';
+    state.token = memoryToken;
+    try {
+      if (memoryToken) sessionStorage.setItem(STORAGE_TOKEN_KEY, memoryToken);
+      else sessionStorage.removeItem(STORAGE_TOKEN_KEY);
+    } catch (e) {}
+  }
+
+  function loadToken() {
+    try {
+      var saved = sessionStorage.getItem(STORAGE_TOKEN_KEY);
+      if (saved) {
+        memoryToken = saved;
+        return saved;
+      }
+    } catch (e) {}
+    return memoryToken;
+  }
+
+  function runGas(methodName) {
+    var args = Array.prototype.slice.call(arguments, 1);
+
+    // Chạy trực tiếp trong Google Apps Script Web App
+    if (typeof google !== 'undefined' && google.script && google.script.run) {
+      return new Promise(function(resolve, reject) {
+        var runner = google.script.run
+          .withSuccessHandler(function(res) { resolve(res); })
+          .withFailureHandler(function(err) {
+            reject(new Error((err && err.message) ? err.message : 'Lỗi kết nối máy chủ.'));
+          });
+        runner[methodName].apply(runner, args);
+      });
+    }
+
+    // Chạy độc lập trên GitHub / Vercel / trình duyệt -> gọi API qua HTTP POST
+    if (!GAS_WEBAPP_URL) {
+      return Promise.reject(new Error('Chưa cấu hình đường dẫn GAS_WEBAPP_URL.'));
+    }
+
+    return fetch(GAS_WEBAPP_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ action: methodName, args: args }),
+      redirect: 'follow'
+    }).then(function(response) {
+      return response.text().then(function(rawText) {
+        var parsed;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch (parseErr) {
+          throw new Error(
+            'Máy chủ Apps Script chưa phản hồi JSON hợp lệ. ' +
+            'Vui lòng dán Code.gs mới nhất (có hàm doPost) vào Apps Script và Triển khai Phiên bản mới với quyền "Bất kỳ ai".'
+          );
+        }
+        if (!response.ok && (!parsed || parsed.ok !== false)) {
+          throw new Error('Lỗi kết nối máy chủ (HTTP ' + response.status + ').');
+        }
+        return parsed;
+      });
+    }).catch(function(err) {
+      if (err && err.name === 'TypeError') {
+        throw new Error(
+          'Không thể kết nối tới máy chủ Google Apps Script. ' +
+          'Vui lòng kiểm tra kết nối mạng hoặc xác nhận Web App đã bật quyền "Bất kỳ ai".'
+        );
+      }
+      throw err;
+    });
+  }
+
+  function escapeHtml(str) {
+    return String(str === null || str === undefined ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function removeVietnameseTones(str) {
+    return String(str || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/đ/g, 'd')
+      .replace(/Đ/g, 'D')
+      .toLowerCase();
+  }
+
+  function fmtNum(n) {
+    var v = Number(n || 0);
+    return Number.isInteger(v) ? String(v) : String(Math.round(v * 100) / 100);
+  }
+
+  function formatPeriodLabel(val) {
+    var s = String(val || '').trim();
+    if (!s) return '--';
+    if (s === '__ALL__') return 'Tất cả các kỳ (Tổng hợp)';
+    if (/^\d{1,2}\/\d{4}$/.test(s)) return 'Tháng ' + s;
+    return s;
+  }
+
+  function parsePointInput(raw) {
+    var clean = String(raw === undefined || raw === null ? '' : raw)
+      .trim()
+      .replace(/\s+/g, '')
+      .replace(/,/g, '.');
+    if (!clean) return NaN;
+    if (!/^[+-]?(\d+(\.\d+)?|\.\d+)$/.test(clean)) return NaN;
+    var val = Number(clean);
+    return isFinite(val) ? val : NaN;
+  }
+
+  function formatEntryTitleHtml(entry) {
+    var ma = String(entry && entry.maTC ? entry.maTC : '').trim();
+    var codeBadge = (ma && ma !== 'Tự nhập' && ma !== 'TU_NHAP')
+      ? ('<span class="code-pill">' + escapeHtml(ma) + '</span> ')
+      : '';
+    return codeBadge + escapeHtml(entry && entry.noiDung ? entry.noiDung : '');
+  }
+
+  function generateRequestId() {
+    return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  }
+
+  function roleLabel(role) {
+    if (role === 'admin') return 'Admin';
+    if (role === 'quanly') return 'Quản lý';
+    return 'Giáo viên';
+  }
+
+  function setBtnLoading(btn, loading, loadingText) {
+    if (!btn) return;
+    if (loading) {
+      if (!btn.dataset.origHtml) btn.dataset.origHtml = btn.innerHTML;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span> ' + escapeHtml(loadingText || 'Đang xử lý...');
+    } else {
+      btn.disabled = false;
+      if (btn.dataset.origHtml) {
+        btn.innerHTML = btn.dataset.origHtml;
+        delete btn.dataset.origHtml;
+      }
+    }
+  }
+
+  function showToast(msg, type) {
+    var box = $('toast-container');
+    var el = document.createElement('div');
+    el.className = 'toast toast-' + (type || 'info');
+    el.textContent = msg;
+    box.appendChild(el);
+    setTimeout(function() {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, 3600);
+  }
+
+  function showBoxError(id, msg) {
+    var el = $(id);
+    if (!el) return;
+    if (msg) {
+      el.textContent = msg;
+      el.classList.remove('hidden');
+    } else {
+      el.textContent = '';
+      el.classList.add('hidden');
+    }
+  }
+
+  function showView(viewId) {
+    ['view-splash', 'view-login', 'view-force-pwd', 'view-app'].forEach(function(id) {
+      $(id).classList.toggle('hidden', id !== viewId);
+    });
+  }
+
+  function openModal(id) { $(id).classList.remove('hidden'); }
+  function closeModal(id) { $(id).classList.add('hidden'); }
+
+  function openConfirmModal(title, message, okLabel, okClass, onConfirm) {
+    $('confirm-title').textContent = title;
+    $('confirm-message').textContent = message;
+    var okBtn = $('btn-confirm-ok');
+    okBtn.textContent = okLabel || 'Xác nhận';
+    okBtn.className = 'btn ' + (okClass || 'btn-primary');
+    state.confirmAction = onConfirm;
+    openModal('modal-confirm');
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function() {
+        showToast('Đã sao chép vào bộ nhớ tạm.', 'success');
+      }).catch(function() {
+        fallbackCopy(text);
+      });
+    } else {
+      fallbackCopy(text);
+    }
+  }
+
+  function fallbackCopy(text) {
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand('copy');
+      showToast('Đã sao chép vào bộ nhớ tạm.', 'success');
+    } catch (e) {
+      showToast('Không thể sao chép tự động, vui lòng bôi đen để copy.', 'error');
+    }
+    document.body.removeChild(ta);
+  }
+
+  function handleAuthFailureIfNeeded(res) {
+    if (!res || res.ok) return false;
+    if (res.code === 'UNAUTHORIZED') {
+      saveToken('');
+      state.user = null;
+      showToast(res.error || 'Phiên đăng nhập đã hết hạn.', 'error');
+      showView('view-login');
+      return true;
+    }
+    if (res.code === 'MUST_CHANGE_PASSWORD') {
+      if (state.user) state.user.mustChangePassword = true;
+      enterForceChangePassword();
+      return true;
+    }
+    return false;
+  }
+
+  /* ==========================================================================
+   * 2. KHỞI ĐỘNG & ĐĂNG NHẬP / ĐỔI MẬT KHẨU
+   * ========================================================================== */
+
+  function bootstrap() {
+    bindEvents();
+    var token = loadToken();
+    if (!token) {
+      showView('view-login');
+      return;
+    }
+    state.token = token;
+    runGas('apiCheckSession', token).then(function(res) {
+      if (res && res.ok && res.user) {
+        onAuthenticated(token, res.user);
+      } else {
+        saveToken('');
+        showView('view-login');
+      }
+    }).catch(function() {
+      showView('view-login');
+    });
+  }
+
+  function onAuthenticated(token, user) {
+    saveToken(token);
+    state.user = user;
+    if (user.mustChangePassword) {
+      enterForceChangePassword();
+      return;
+    }
+    enterMainApp();
+  }
+
+  function enterForceChangePassword() {
+    showBoxError('force-pwd-error', '');
+    $('form-force-pwd').reset();
+    if (state.user) {
+      $('force-pwd-user-info').textContent =
+        'Tài khoản: ' + state.user.hoTen + ' (' + state.user.tenDangNhap + ') — Bắt buộc đổi mật khẩu trước khi tiếp tục.';
+    }
+    showView('view-force-pwd');
+  }
+
+  function enterMainApp() {
+    var u = state.user;
+    $('hdr-user-name').textContent = u.hoTen + ' (' + u.maGV + ')';
+    var roleEl = $('hdr-user-role');
+    roleEl.textContent = roleLabel(u.vaiTro);
+    roleEl.className = 'role-tag role-' + u.vaiTro;
+    $('ws-user-dept').textContent = u.toChuyenMon || '';
+
+    var isAdmin = u.vaiTro === 'admin';
+    var isManagerOrAdmin = isAdmin || u.vaiTro === 'quanly';
+    $('nav-tab-score').textContent = isManagerOrAdmin ? 'Nhập điểm' : 'Nhập điểm của tôi';
+    $('nav-tab-report').classList.remove('hidden');
+    $('nav-tab-ranking').classList.remove('hidden');
+    $('nav-tab-admin').classList.toggle('hidden', !isAdmin);
+
+    state.selectedTargetMaGV = '';
+    if ($('ws-proxy-dept')) $('ws-proxy-dept').value = 'all';
+    if ($('ws-proxy-search')) $('ws-proxy-search').value = '';
+
+    showView('view-app');
+    switchMainTab('score');
+  }
+
+  function handleLoginSubmit(e) {
+    e.preventDefault();
+    showBoxError('login-error', '');
+    var btn = $('btn-login');
+    var username = $('login-username').value.trim();
+    var password = $('login-password').value;
+
+    setBtnLoading(btn, true, 'Đang đăng nhập...');
+    runGas('apiLogin', username, password).then(function(res) {
+      setBtnLoading(btn, false);
+      if (!res || !res.ok) {
+        showBoxError('login-error', (res && res.error) || 'Đăng nhập thất bại.');
+        return;
+      }
+      $('login-password').value = '';
+      onAuthenticated(res.token, res.user);
+      showToast('Chào mừng ' + res.user.hoTen + '!', 'success');
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showBoxError('login-error', err.message);
+    });
+  }
+
+  function handleForcePwdSubmit(e) {
+    e.preventDefault();
+    showBoxError('force-pwd-error', '');
+    var oldPwd = $('fp-old').value;
+    var newPwd = $('fp-new').value;
+    var confirmPwd = $('fp-confirm').value;
+
+    if (newPwd.length < 8) {
+      showBoxError('force-pwd-error', 'Mật khẩu mới phải có ít nhất 8 ký tự.');
+      return;
+    }
+    if (newPwd === oldPwd) {
+      showBoxError('force-pwd-error', 'Mật khẩu mới phải khác mật khẩu hiện tại.');
+      return;
+    }
+    if (newPwd !== confirmPwd) {
+      showBoxError('force-pwd-error', 'Mật khẩu nhập lại không khớp.');
+      return;
+    }
+
+    var btn = $('btn-force-pwd');
+    setBtnLoading(btn, true, 'Đang cập nhật...');
+    runGas('apiChangePassword', state.token, oldPwd, newPwd).then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) return;
+      if (!res || !res.ok) {
+        showBoxError('force-pwd-error', (res && res.error) || 'Không thể đổi mật khẩu.');
+        return;
+      }
+      showToast('Đổi mật khẩu thành công!', 'success');
+      onAuthenticated(res.token, res.user);
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showBoxError('force-pwd-error', err.message);
+    });
+  }
+
+  function handleVoluntaryPwdSubmit(e) {
+    e.preventDefault();
+    showBoxError('cp-error', '');
+    var oldPwd = $('cp-old').value;
+    var newPwd = $('cp-new').value;
+    var confirmPwd = $('cp-confirm').value;
+
+    if (newPwd.length < 8) {
+      showBoxError('cp-error', 'Mật khẩu mới phải có ít nhất 8 ký tự.');
+      return;
+    }
+    if (newPwd === oldPwd) {
+      showBoxError('cp-error', 'Mật khẩu mới phải khác mật khẩu hiện tại.');
+      return;
+    }
+    if (newPwd !== confirmPwd) {
+      showBoxError('cp-error', 'Mật khẩu nhập lại không khớp.');
+      return;
+    }
+
+    var btn = $('btn-submit-changepwd');
+    setBtnLoading(btn, true, 'Đang lưu...');
+    runGas('apiChangePassword', state.token, oldPwd, newPwd).then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) return;
+      if (!res || !res.ok) {
+        showBoxError('cp-error', (res && res.error) || 'Không thể đổi mật khẩu.');
+        return;
+      }
+      saveToken(res.token);
+      state.user = res.user;
+      $('form-change-pwd').reset();
+      closeModal('modal-changepwd');
+      showToast('Đã đổi mật khẩu thành công!', 'success');
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showBoxError('cp-error', err.message);
+    });
+  }
+
+  function handleLogout() {
+    var tok = state.token;
+    saveToken('');
+    state.user = null;
+    state.ws = null;
+    state.selectedTargetMaGV = '';
+    state.rep = null;
+    state.rank = null;
+    state.adm = null;
+    showView('view-login');
+    showToast('Đã đăng xuất.', 'info');
+    if (tok) {
+      runGas('apiLogout', tok).catch(function() {});
+    }
+  }
+
+  /* ==========================================================================
+   * 3. CHUYỂN TAB CHÍNH
+   * ========================================================================== */
+
+  function switchMainTab(tab) {
+    state.activeMainTab = tab;
+    document.querySelectorAll('[data-main-tab]').forEach(function(btn) {
+      btn.classList.toggle('active', btn.dataset.mainTab === tab);
+    });
+    $('tab-score').classList.toggle('hidden', tab !== 'score');
+    $('tab-report').classList.toggle('hidden', tab !== 'report');
+    $('tab-ranking').classList.toggle('hidden', tab !== 'ranking');
+    $('tab-admin').classList.toggle('hidden', tab !== 'admin');
+
+    if (tab === 'score') {
+      loadWorkspace(state.ws ? state.ws.selectedMonth : '', state.selectedTargetMaGV);
+    } else if (tab === 'report') {
+      loadReport(state.rep ? state.rep.selectedMonth : (state.rank ? state.rank.selectedMonth : (state.ws ? state.ws.selectedMonth : '')));
+    } else if (tab === 'ranking') {
+      loadRanking(state.rank ? state.rank.selectedMonth : (state.rep ? state.rep.selectedMonth : (state.ws ? state.ws.selectedMonth : '')));
+    } else if (tab === 'admin') {
+      loadAdminData();
+    }
+  }
+
+  /* ==========================================================================
+   * 4. TAB 1: NHẬP ĐIỂM & XOÁ ĐIỂM CỦA TÔI
+   * ========================================================================== */
+
+  function loadWorkspace(requestedMonth, requestedTargetMaGV) {
+    var btn = $('btn-ws-refresh');
+    setBtnLoading(btn, true, 'Đang tải...');
+    var targetMa = (requestedTargetMaGV !== undefined && requestedTargetMaGV !== null)
+      ? requestedTargetMaGV
+      : (state.selectedTargetMaGV || '');
+    runGas('apiGetWorkspaceData', state.token, requestedMonth || '', targetMa).then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) return;
+      if (!res || !res.ok) {
+        showToast((res && res.error) || 'Không tải được dữ liệu.', 'error');
+        return;
+      }
+      state.ws = res;
+      state.user = res.user;
+      state.selectedTargetMaGV = res.targetUser ? res.targetUser.maGV : '';
+      renderWorkspace();
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showToast(err.message, 'error');
+    });
+  }
+
+  function renderProxyTeacherSelector() {
+    var ws = state.ws;
+    var bar = $('ws-proxy-bar');
+    var banner = $('ws-proxy-banner');
+    var list = (ws && ws.manageableTeachers) || [];
+
+    if (!ws || !ws.user || ws.user.vaiTro === 'giaovien' || list.length <= 1) {
+      if (bar) bar.classList.add('hidden');
+      if (banner) banner.classList.add('hidden');
+      return;
+    }
+
+    bar.classList.remove('hidden');
+    var isAdmin = ws.user.vaiTro === 'admin';
+    var deptSel = $('ws-proxy-dept');
+    if (isAdmin) {
+      deptSel.classList.remove('hidden');
+      var deptsMap = {};
+      list.forEach(function(t) { deptsMap[t.toChuyenMon || 'Chưa phân tổ'] = true; });
+      var depts = Object.keys(deptsMap).sort(function(a, b) { return a.localeCompare(b, 'vi'); });
+      var prevDept = deptSel.value || 'all';
+      deptSel.innerHTML = ['<option value="all">Tất cả tổ chuyên môn</option>'].concat(
+        depts.map(function(d) {
+          return '<option value="' + escapeHtml(d) + '">' + escapeHtml(d) + '</option>';
+        })
+      ).join('');
+      deptSel.value = (prevDept && deptsMap[prevDept]) ? prevDept : 'all';
+    } else {
+      deptSel.classList.add('hidden');
+      deptSel.value = 'all';
+    }
+
+    var selectedDept = isAdmin ? (deptSel.value || 'all') : 'all';
+    var q = removeVietnameseTones(($('ws-proxy-search').value || '').trim());
+    var filtered = list.filter(function(t) {
+      if (selectedDept !== 'all' && t.toChuyenMon !== selectedDept) return false;
+      if (q) {
+        var hay = removeVietnameseTones(t.maGV + ' ' + t.hoTen + ' ' + t.toChuyenMon);
+        if (hay.indexOf(q) === -1) return false;
+      }
+      return true;
+    });
+
+    var activeId = (ws.targetUser && ws.targetUser.maGV) || ws.user.maGV;
+    var teacherSel = $('ws-proxy-teacher');
+    var hasActive = filtered.some(function(t) { return t.maGV === activeId; });
+    var optionsList = filtered.slice();
+    if (!hasActive && ws.targetUser) {
+      optionsList.unshift({
+        maGV: ws.targetUser.maGV,
+        hoTen: ws.targetUser.hoTen,
+        toChuyenMon: ws.targetUser.toChuyenMon,
+        _pinned: true
+      });
+    }
+
+    teacherSel.innerHTML = optionsList.map(function(t) {
+      var suffix = t.maGV === ws.user.maGV ? ' (Của tôi)' : (t._pinned ? ' (Đang chọn)' : '');
+      var label = t.hoTen + ' (' + t.maGV + (isAdmin ? (' • ' + t.toChuyenMon) : '') + ')' + suffix;
+      return '<option value="' + escapeHtml(t.maGV) + '"' + (t.maGV === activeId ? ' selected' : '') + '>' +
+        escapeHtml(label) + '</option>';
+    }).join('');
+    teacherSel.value = activeId;
+
+    if (ws.isProxyMode && ws.targetUser) {
+      $('ws-proxy-banner-text').innerHTML =
+        'Đang nhập / quản lý điểm hộ cho: <strong>' + escapeHtml(ws.targetUser.hoTen) +
+        ' (' + escapeHtml(ws.targetUser.maGV) + ' — ' + escapeHtml(ws.targetUser.toChuyenMon) + ')</strong>';
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+  }
+
+  function renderWorkspace() {
+    var ws = state.ws;
+    if (!ws) return;
+
+    // Danh sách kỳ
+    var sel = $('ws-month-select');
+    if (!ws.periods || ws.periods.length === 0) {
+      sel.innerHTML = '<option value="">Chưa có kỳ nào</option>';
+    } else {
+      sel.innerHTML = ws.periods.map(function(p) {
+        return '<option value="' + escapeHtml(p.thang) + '"' +
+          (p.thang === ws.selectedMonth ? ' selected' : '') + '>' +
+          escapeHtml(formatPeriodLabel(p.thang)) + ' (' + escapeHtml(p.trangThai) + ')</option>';
+      }).join('');
+    }
+
+    var badge = $('ws-period-badge');
+    if (!ws.selectedMonth) {
+      badge.textContent = 'Chưa có kỳ';
+      badge.className = 'pill pill-gray';
+    } else if (ws.selectedPeriodStatus === 'Mở') {
+      badge.textContent = 'Đang mở';
+      badge.className = 'pill pill-open';
+    } else {
+      badge.textContent = 'Đã chốt';
+      badge.className = 'pill pill-closed';
+    }
+
+    renderProxyTeacherSelector();
+
+    // Banner trạng thái chốt kỳ
+    var banner = $('ws-closed-banner');
+    var periodLabel = formatPeriodLabel(ws.selectedMonth);
+    if (!ws.selectedMonth) {
+      banner.textContent = 'Admin chưa tạo kỳ nhập điểm nào. Vui lòng liên hệ Quản trị viên.';
+      banner.classList.remove('hidden');
+    } else if (ws.selectedPeriodStatus === 'Chốt') {
+      if (ws.user.vaiTro === 'giaovien') {
+        banner.textContent = periodLabel + ' đã chốt. Bạn chỉ được xem điểm, không thể nhập hoặc xoá.';
+      } else if (ws.user.vaiTro === 'quanly') {
+        banner.textContent = periodLabel + ' đã chốt. Tài khoản Quản lý vẫn được phép nhập, sửa và xoá điểm cho tổ mình.';
+      } else {
+        banner.textContent = periodLabel + ' đang ở trạng thái Chốt. Tài khoản Admin vẫn có toàn quyền hoặc có thể mở lại kỳ ở tab Quản trị.';
+      }
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+
+    // 3 KPI tổng hợp
+    $('kpi-tong-cong').textContent = '+' + fmtNum(ws.summary.tongCong);
+    $('kpi-luot-cong').textContent = ws.summary.soLuotCong + ' lượt cộng';
+    $('kpi-tong-tru').textContent = '-' + fmtNum(ws.summary.tongTru);
+    $('kpi-luot-tru').textContent = ws.summary.soLuotTru + ' lượt trừ';
+    $('kpi-con-lai').textContent = fmtNum(ws.summary.diemConLai);
+    $('my-list-month').textContent = formatPeriodLabel(ws.selectedMonth);
+    var listOwnerEl = $('my-list-owner');
+    if (listOwnerEl) {
+      listOwnerEl.textContent = (ws.isProxyMode && ws.targetUser) ? ('của ' + ws.targetUser.hoTen + ' ') : 'của tôi ';
+    }
+
+    // Bật / khoá 2 form nhập điểm (nhiều dòng)
+    ensureInitialEntryRows('plus');
+    ensureInitialEntryRows('minus');
+    syncEntryRowsUI('plus');
+    syncEntryRowsUI('minus');
+
+    updateScorePreview('plus');
+    updateScorePreview('minus');
+    renderMyScoresTable();
+  }
+
+  function createEntryRowElement(kind) {
+    var row = document.createElement('div');
+    row.className = 'entry-row';
+    var contentPh = kind === 'plus'
+      ? 'Nội dung điểm cộng (vd: Hướng dẫn HS thi KHKT...)'
+      : 'Nội dung điểm trừ (vd: Nộp báo cáo chậm hạn...)';
+    var ptsPh = kind === 'plus' ? '+ Điểm' : '- Điểm';
+    row.innerHTML =
+      '<div class="entry-row-top">' +
+        '<span class="entry-row-num">1</span>' +
+        '<input type="text" class="form-control entry-content" maxlength="500" placeholder="' + escapeHtml(contentPh) + '">' +
+        '<input type="text" inputmode="decimal" class="form-control entry-points" placeholder="' + escapeHtml(ptsPh) + '">' +
+        '<button type="button" class="btn btn-danger-outline btn-remove-row" title="Xoá dòng">&times;</button>' +
+      '</div>' +
+      '<div class="entry-row-note">' +
+        '<input type="text" class="form-control entry-note" maxlength="500" placeholder="Ghi chú (tuỳ chọn)...">' +
+      '</div>';
+    return row;
+  }
+
+  function ensureInitialEntryRows(kind) {
+    var box = $(kind + '-rows');
+    if (box && box.children.length === 0) {
+      box.appendChild(createEntryRowElement(kind));
+    }
+  }
+
+  function resetEntryRows(kind) {
+    var box = $(kind + '-rows');
+    if (!box) return;
+    box.innerHTML = '';
+    box.appendChild(createEntryRowElement(kind));
+    syncEntryRowsUI(kind);
+    updateScorePreview(kind);
+  }
+
+  function addEntryRow(kind) {
+    if (!state.ws || !state.ws.canEnterScore) return;
+    var box = $(kind + '-rows');
+    if (!box) return;
+    if (box.children.length >= MAX_BATCH_ROWS) {
+      showToast('Mỗi lần chỉ nên nhập tối đa ' + MAX_BATCH_ROWS + ' dòng.', 'info');
+      return;
+    }
+    var row = createEntryRowElement(kind);
+    box.appendChild(row);
+    syncEntryRowsUI(kind);
+    updateScorePreview(kind);
+    var contentInput = row.querySelector('.entry-content');
+    if (contentInput) contentInput.focus();
+  }
+
+  function syncEntryRowsUI(kind) {
+    var box = $(kind + '-rows');
+    if (!box) return;
+    var disabled = !(state.ws && state.ws.canEnterScore);
+    var rows = Array.prototype.slice.call(box.querySelectorAll('.entry-row'));
+    rows.forEach(function(row, idx) {
+      var numEl = row.querySelector('.entry-row-num');
+      if (numEl) numEl.textContent = String(idx + 1);
+      var contentEl = row.querySelector('.entry-content');
+      var ptsEl = row.querySelector('.entry-points');
+      var noteEl = row.querySelector('.entry-note');
+      var rmBtn = row.querySelector('.btn-remove-row');
+      if (contentEl) contentEl.disabled = disabled;
+      if (ptsEl) ptsEl.disabled = disabled;
+      if (noteEl) noteEl.disabled = disabled;
+      if (rmBtn) rmBtn.disabled = disabled || rows.length <= 1;
+    });
+    var addBtn = $('btn-add-' + kind + '-row');
+    var saveBtn = $('btn-save-' + kind);
+    if (addBtn) addBtn.disabled = disabled;
+    if (saveBtn) saveBtn.disabled = disabled;
+  }
+
+  function updateScorePreview(kind) {
+    var box = $(kind + '-rows');
+    var labelEl = $(kind + '-preview-label');
+    var prevEl = $(kind + '-preview');
+    var total = 0;
+    var validCount = 0;
+
+    if (box) {
+      var rows = box.querySelectorAll('.entry-row');
+      for (var i = 0; i < rows.length; i++) {
+        var ptsInput = rows[i].querySelector('.entry-points');
+        var val = parsePointInput(ptsInput ? ptsInput.value : '');
+        if (!isNaN(val) && val !== 0 && (kind === 'minus' || val > 0)) {
+          var absRounded = Math.round(Math.abs(val) * 100) / 100;
+          if (absRounded > 0) {
+            total = Math.round((total + absRounded) * 100) / 100;
+            validCount++;
+          }
+        }
+      }
+    }
+
+    if (labelEl) {
+      labelEl.textContent = 'Tổng sẽ lưu (' + validCount + ' dòng):';
+    }
+    if (prevEl) {
+      prevEl.textContent = (kind === 'plus' ? '+' : '-') + fmtNum(total) + ' điểm';
+    }
+  }
+
+  function handleSaveScore(kind, e) {
+    e.preventDefault();
+    if (!state.ws || !state.ws.canEnterScore) {
+      showToast('Không thể nhập điểm ở kỳ tháng hiện tại.', 'error');
+      return;
+    }
+    if ((kind === 'plus' && state.savingPlus) || (kind === 'minus' && state.savingMinus)) {
+      return;
+    }
+
+    var box = $(kind + '-rows');
+    if (!box) return;
+    var rows = Array.prototype.slice.call(box.querySelectorAll('.entry-row'));
+    var items = [];
+    var loaiLabel = kind === 'plus' ? 'cộng' : 'trừ';
+
+    for (var i = 0; i < rows.length; i++) {
+      rows[i].classList.remove('entry-row-error');
+    }
+
+    for (var idx = 0; idx < rows.length; idx++) {
+      var row = rows[idx];
+      var rowNum = idx + 1;
+      var contentEl = row.querySelector('.entry-content');
+      var ptsEl = row.querySelector('.entry-points');
+      var noteEl = row.querySelector('.entry-note');
+      var contentVal = contentEl ? contentEl.value.trim() : '';
+      var rawPointStr = ptsEl ? ptsEl.value.trim() : '';
+      var noteVal = noteEl ? noteEl.value.trim() : '';
+
+      // Tự bỏ qua các dòng để trống hoàn toàn
+      if (!contentVal && !rawPointStr && !noteVal) {
+        continue;
+      }
+
+      if (!contentVal) {
+        row.classList.add('entry-row-error');
+        if (contentEl) contentEl.focus();
+        showToast('Dòng ' + rowNum + ': Vui lòng nhập nội dung điểm ' + loaiLabel + '.', 'error');
+        return;
+      }
+      if (contentVal.length > 500) {
+        row.classList.add('entry-row-error');
+        if (contentEl) contentEl.focus();
+        showToast('Dòng ' + rowNum + ': Nội dung không được vượt quá 500 ký tự.', 'error');
+        return;
+      }
+      if (noteVal.length > 500) {
+        row.classList.add('entry-row-error');
+        if (noteEl) noteEl.focus();
+        showToast('Dòng ' + rowNum + ': Ghi chú không được vượt quá 500 ký tự.', 'error');
+        return;
+      }
+
+      var parsed = parsePointInput(rawPointStr);
+      if (isNaN(parsed)) {
+        row.classList.add('entry-row-error');
+        if (ptsEl) ptsEl.focus();
+        showToast('Dòng ' + rowNum + ': Vui lòng nhập số điểm hợp lệ (ví dụ: 0.8 hoặc 1).', 'error');
+        return;
+      }
+      if (kind === 'plus' && parsed <= 0) {
+        row.classList.add('entry-row-error');
+        if (ptsEl) ptsEl.focus();
+        showToast('Dòng ' + rowNum + ': Điểm cộng phải là số dương lớn hơn 0.', 'error');
+        return;
+      }
+      var diemVal = Math.round(Math.abs(parsed) * 100) / 100;
+      if (diemVal <= 0 || diemVal > 1000) {
+        row.classList.add('entry-row-error');
+        if (ptsEl) ptsEl.focus();
+        showToast('Dòng ' + rowNum + ': Số điểm phải từ 0.01 đến 1000.', 'error');
+        return;
+      }
+
+      items.push({
+        noiDung: contentVal,
+        diem: diemVal,
+        ghiChu: noteVal
+      });
+    }
+
+    if (items.length === 0) {
+      if (rows[0]) {
+        rows[0].classList.add('entry-row-error');
+        var firstInput = rows[0].querySelector('.entry-content');
+        if (firstInput) firstInput.focus();
+      }
+      showToast('Vui lòng nhập ít nhất 1 dòng điểm ' + loaiLabel + '.', 'error');
+      return;
+    }
+
+    var btn = $('btn-save-' + kind);
+    if (kind === 'plus') state.savingPlus = true;
+    else state.savingMinus = true;
+    setBtnLoading(btn, true, 'Đang lưu...');
+
+    var payload = {
+      thang: state.ws.selectedMonth,
+      targetMaGV: (state.ws && state.ws.targetUser) ? state.ws.targetUser.maGV : '',
+      loai: kind === 'plus' ? 'Cộng' : 'Trừ',
+      items: items,
+      requestId: generateRequestId()
+    };
+
+    runGas('apiAddScoresBatch', state.token, payload).then(function(res) {
+      if (kind === 'plus') state.savingPlus = false;
+      else state.savingMinus = false;
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) return;
+      if (!res || !res.ok) {
+        showToast((res && res.error) || 'Lưu điểm thất bại.', 'error');
+        return;
+      }
+      state.ws = res;
+      resetEntryRows(kind);
+      renderWorkspace();
+      showToast(res.message || 'Đã lưu điểm thành công!', 'success');
+    }).catch(function(err) {
+      if (kind === 'plus') state.savingPlus = false;
+      else state.savingMinus = false;
+      setBtnLoading(btn, false);
+      showToast(err.message, 'error');
+    });
+  }
+
+  function renderMyScoresTable() {
+    var tbody = $('my-scores-tbody');
+    var ws = state.ws;
+    if (!ws || !ws.myScores) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty-state">Chưa có dữ liệu.</td></tr>';
+      return;
+    }
+
+    var list = ws.myScores.filter(function(item) {
+      return state.myFilter === 'all' || item.loai === state.myFilter;
+    });
+
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty-state">Chưa có dòng điểm nào trong ' +
+        escapeHtml(formatPeriodLabel(ws.selectedMonth)) + '.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = list.map(function(s) {
+      var isMinus = s.loai === 'Trừ';
+      var badge = isMinus
+        ? '<span class="pill pill-closed">Trừ</span>'
+        : '<span class="pill pill-open">Cộng</span>';
+      var ptsHtml = isMinus
+        ? '<span class="text-minus">-' + fmtNum(Math.abs(s.tongDiem)) + '</span>'
+        : '<span class="text-plus">+' + fmtNum(Math.abs(s.tongDiem)) + '</span>';
+      var canModifyOwn = Boolean(ws.canEditOwnScore || ws.canDeleteOwnScore);
+      var actionHtml = canModifyOwn
+        ? '<div class="toolbar-group" style="justify-content:center;">' +
+            '<button type="button" class="btn btn-outline btn-sm" data-edit-own="' + escapeHtml(s.id) + '">Sửa</button>' +
+            '<button type="button" class="btn btn-danger-outline btn-sm" data-del-own="' + escapeHtml(s.id) + '">Xoá</button>' +
+          '</div>'
+        : '<span class="muted small">Đã khoá</span>';
+
+      return '<tr>' +
+        '<td>' + badge + '</td>' +
+        '<td><div class="fw-bold">' + formatEntryTitleHtml(s) + '</div>' +
+        (s.ghiChu ? '<div class="muted small mt-8" style="margin-top:3px;">Ghi chú: ' + escapeHtml(s.ghiChu) + '</div>' : '') + '</td>' +
+        '<td class="text-right">' + ptsHtml + '</td>' +
+        '<td class="small muted">' + escapeHtml(s.thoiGianNhap) + '</td>' +
+        '<td class="text-center">' + actionHtml + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  /* ==========================================================================
+   * 5. MODAL SỬA & XOÁ ĐIỂM (TỰ SỬA/XOÁ, QUẢN LÝ TỔ & ADMIN)
+   * ========================================================================== */
+
+  function openEditScoreModal(entry, isOtherTeacher) {
+    state.editTarget = { entry: entry, isOtherTeacher: isOtherTeacher };
+    showBoxError('edit-score-error', '');
+
+    $('edit-score-info').innerHTML =
+      '<div><strong>Giáo viên:</strong> ' + escapeHtml((entry.hoTen || state.user.hoTen) + ' (' + entry.maGV + ')') + '</div>' +
+      '<div><strong>Tháng:</strong> ' + escapeHtml(entry.thang) + '</div>';
+    $('edit-score-loai').value = entry.loai === 'Trừ' ? 'Trừ' : 'Cộng';
+    $('edit-score-content').value = entry.noiDung || '';
+    $('edit-score-points').value = fmtNum(Math.abs(entry.tongDiem));
+    $('edit-score-note').value = entry.ghiChu || '';
+    $('edit-score-reason').value = '';
+
+    if (isOtherTeacher) {
+      $('edit-score-reason-label').innerHTML = 'Lý do sửa <span class="text-minus">* (Bắt buộc khi sửa điểm của giáo viên khác)</span>';
+      $('edit-score-reason').placeholder = 'Ví dụ: Điều chỉnh lại số điểm theo minh chứng thực tế';
+    } else {
+      $('edit-score-reason-label').textContent = 'Lý do sửa (tuỳ chọn)';
+      $('edit-score-reason').placeholder = 'Ví dụ: Cập nhật lại nội dung / số điểm';
+    }
+
+    openModal('modal-edit-score');
+  }
+
+  function handleConfirmEditScore(e) {
+    e.preventDefault();
+    if (!state.editTarget) return;
+    showBoxError('edit-score-error', '');
+
+    var loai = $('edit-score-loai').value === 'Trừ' ? 'Trừ' : 'Cộng';
+    var contentVal = $('edit-score-content').value.trim();
+    var rawPointStr = $('edit-score-points').value.trim();
+    var noteVal = $('edit-score-note').value.trim();
+    var reason = $('edit-score-reason').value.trim();
+
+    if (!contentVal) {
+      showBoxError('edit-score-error', 'Vui lòng nhập nội dung điểm.');
+      $('edit-score-content').focus();
+      return;
+    }
+    if (contentVal.length > 1000) {
+      showBoxError('edit-score-error', 'Nội dung không được vượt quá 1000 ký tự.');
+      $('edit-score-content').focus();
+      return;
+    }
+    var parsed = parsePointInput(rawPointStr);
+    if (isNaN(parsed)) {
+      showBoxError('edit-score-error', 'Số điểm không hợp lệ (ví dụ: 0.8 hoặc 1).');
+      $('edit-score-points').focus();
+      return;
+    }
+    if (loai === 'Cộng' && parsed <= 0) {
+      showBoxError('edit-score-error', 'Điểm cộng phải là số dương lớn hơn 0.');
+      $('edit-score-points').focus();
+      return;
+    }
+    var diemVal = Math.round(Math.abs(parsed) * 100) / 100;
+    if (diemVal <= 0 || diemVal > 1000) {
+      showBoxError('edit-score-error', 'Số điểm phải từ 0.01 đến 1000.');
+      $('edit-score-points').focus();
+      return;
+    }
+    if (noteVal.length > 500) {
+      showBoxError('edit-score-error', 'Ghi chú không được vượt quá 500 ký tự.');
+      $('edit-score-note').focus();
+      return;
+    }
+    if (state.editTarget.isOtherTeacher && reason.length < 3) {
+      showBoxError('edit-score-error', 'Vui lòng nhập lý do sửa (ít nhất 3 ký tự) khi sửa điểm của giáo viên khác.');
+      $('edit-score-reason').focus();
+      return;
+    }
+
+    var btn = $('btn-confirm-edit');
+    setBtnLoading(btn, true, 'Đang lưu...');
+    var payload = {
+      scoreId: state.editTarget.entry.id,
+      loai: loai,
+      noiDung: contentVal,
+      diem: diemVal,
+      ghiChu: noteVal,
+      reason: reason
+    };
+
+    runGas('apiUpdateScore', state.token, payload).then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) {
+        closeModal('modal-edit-score');
+        return;
+      }
+      if (!res || !res.ok) {
+        showBoxError('edit-score-error', (res && res.error) || 'Không thể cập nhật dòng điểm.');
+        return;
+      }
+      closeModal('modal-edit-score');
+      showToast(res.message || 'Đã cập nhật dòng điểm.', 'success');
+      state.rank = null;
+
+      if (state.activeMainTab === 'report') {
+        loadReport(state.rep ? state.rep.selectedMonth : '');
+      } else {
+        loadWorkspace(state.ws ? state.ws.selectedMonth : '', state.selectedTargetMaGV);
+      }
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showBoxError('edit-score-error', err.message);
+    });
+  }
+
+  function openDeleteModal(entry, isOtherTeacher) {
+    state.deleteTarget = { entry: entry, isOtherTeacher: isOtherTeacher };
+    showBoxError('del-error', '');
+    $('del-reason-input').value = '';
+
+    var isMinus = entry.loai === 'Trừ';
+    var pts = (isMinus ? '-' : '+') + fmtNum(Math.abs(entry.tongDiem)) + ' điểm';
+    var qtyNote = Number(entry.soLan) > 1
+      ? (' (' + fmtNum(entry.diemMoiLan) + ' × ' + fmtNum(entry.soLan) + ' lần)')
+      : '';
+    $('del-summary').innerHTML =
+      '<div><strong>Giáo viên:</strong> ' + escapeHtml((entry.hoTen || state.user.hoTen) + ' (' + entry.maGV + ')') + '</div>' +
+      '<div><strong>Tháng:</strong> ' + escapeHtml(entry.thang) + ' • <strong>Loại:</strong> ' + escapeHtml(entry.loai) + '</div>' +
+      '<div><strong>Nội dung:</strong> ' + formatEntryTitleHtml(entry) + '</div>' +
+      '<div><strong>Điểm:</strong> <span class="' + (isMinus ? 'text-minus' : 'text-plus') + '">' + escapeHtml(pts) +
+      '</span>' + escapeHtml(qtyNote) + '</div>' +
+      (entry.ghiChu ? '<div><strong>Ghi chú:</strong> ' + escapeHtml(entry.ghiChu) + '</div>' : '');
+
+    if (isOtherTeacher) {
+      $('del-reason-label').innerHTML = 'Lý do xoá <span class="text-minus">* (Bắt buộc khi xoá điểm của giáo viên khác)</span>';
+      $('del-reason-input').placeholder = 'Ví dụ: Nhập trùng tiêu chí / không đúng thực tế';
+    } else {
+      $('del-reason-label').textContent = 'Lý do xoá (tuỳ chọn)';
+      $('del-reason-input').placeholder = 'Ví dụ: Nhập nhầm số lần, xoá để nhập lại';
+    }
+
+    openModal('modal-delete');
+  }
+
+  function handleConfirmDelete() {
+    if (!state.deleteTarget) return;
+    showBoxError('del-error', '');
+    var reason = $('del-reason-input').value.trim();
+
+    if (state.deleteTarget.isOtherTeacher && reason.length < 3) {
+      showBoxError('del-error', 'Vui lòng nhập lý do xoá (ít nhất 3 ký tự) khi xoá điểm của giáo viên khác.');
+      return;
+    }
+
+    var btn = $('btn-confirm-delete');
+    setBtnLoading(btn, true, 'Đang xoá...');
+    var targetId = state.deleteTarget.entry.id;
+
+    runGas('apiDeleteScore', state.token, targetId, reason).then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) {
+        closeModal('modal-delete');
+        return;
+      }
+      if (!res || !res.ok) {
+        showBoxError('del-error', (res && res.error) || 'Không thể xoá dòng điểm.');
+        return;
+      }
+      closeModal('modal-delete');
+      showToast(res.message || 'Đã xoá dòng điểm.', 'success');
+      state.rank = null;
+
+      if (state.activeMainTab === 'report') {
+        loadReport(state.rep ? state.rep.selectedMonth : '');
+      } else {
+        loadWorkspace(state.ws ? state.ws.selectedMonth : '', state.selectedTargetMaGV);
+      }
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showBoxError('del-error', err.message);
+    });
+  }
+
+  /* ==========================================================================
+   * 6. TAB 2: BÁO CÁO & TOÀN TRƯỜNG (ADMIN / QUẢN LÝ)
+   * ========================================================================== */
+
+  function loadReport(requestedMonth) {
+    var btn = $('btn-rep-refresh');
+    setBtnLoading(btn, true, 'Đang tải...');
+    $('rep-export-result').classList.add('hidden');
+
+    runGas('apiGetReportData', state.token, requestedMonth || '').then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) return;
+      if (!res || !res.ok) {
+        showToast((res && res.error) || 'Không tải được báo cáo.', 'error');
+        return;
+      }
+      state.rep = res;
+      renderReport();
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showToast(err.message, 'error');
+    });
+  }
+
+  function renderReport() {
+    var rep = state.rep;
+    if (!rep) return;
+
+    // Dropdown kỳ báo cáo
+    var sel = $('rep-month-select');
+    var periodsArr = rep.periods || [];
+    if (periodsArr.length === 0) {
+      sel.innerHTML = '<option value="">Chưa có kỳ nào</option>';
+    } else {
+      var optsHtml = periodsArr.map(function(p) {
+        return '<option value="' + escapeHtml(p.thang) + '"' +
+          (p.thang === rep.selectedMonth ? ' selected' : '') + '>' +
+          escapeHtml(formatPeriodLabel(p.thang)) + ' (' + escapeHtml(p.trangThai) + ')</option>';
+      });
+      optsHtml.push(
+        '<option value="__ALL__"' + (rep.selectedMonth === '__ALL__' ? ' selected' : '') + '>Tất cả các kỳ (Tổng hợp)</option>'
+      );
+      sel.innerHTML = optsHtml.join('');
+    }
+
+    var badge = $('rep-period-badge');
+    if (rep.selectedMonth === '__ALL__') {
+      badge.textContent = 'Tổng hợp';
+      badge.className = 'pill pill-open';
+    } else {
+      badge.textContent = rep.trangThaiKy === 'Mở' ? 'Đang mở' : (rep.trangThaiKy === 'Chốt' ? 'Đã chốt' : '--');
+      badge.className = 'pill ' + (rep.trangThaiKy === 'Mở' ? 'pill-open' : (rep.trangThaiKy === 'Chốt' ? 'pill-closed' : 'pill-gray'));
+    }
+
+    var exportBtn = $('btn-rep-export');
+    if (exportBtn) {
+      exportBtn.classList.toggle('hidden', !rep.canExport);
+      if (rep.canExport) {
+        exportBtn.textContent = rep.exportScope
+          ? ('Xuất Excel tổ ' + rep.exportScope)
+          : 'Xuất ra Sheet / Excel';
+      }
+    }
+
+    var role = state.user ? state.user.vaiTro : 'giaovien';
+    var entriesBanner = $('rep-entries-banner');
+    if (entriesBanner) {
+      if (role === 'admin') {
+        entriesBanner.innerHTML = 'Tài khoản <strong>Admin</strong> có toàn quyền xem, <strong>Sửa / Xoá</strong> điểm toàn trường (kể cả tháng đã chốt, bắt buộc nhập lý do khi sửa/xoá điểm của người khác) và Xuất Excel toàn trường.';
+      } else if (role === 'quanly') {
+        entriesBanner.innerHTML = 'Tài khoản <strong>Quản lý tổ (' + escapeHtml(state.user.toChuyenMon || '') + ')</strong> xem được toàn trường, được phép <strong>Sửa / Xoá</strong> điểm của giáo viên thuộc tổ mình <strong>kể cả tháng đã chốt</strong> (bắt buộc nhập lý do khi sửa/xoá điểm người khác) và Xuất Excel riêng tổ mình.';
+      } else {
+        entriesBanner.innerHTML = 'Bạn đang ở chế độ <strong>xem toàn trường</strong>. Bạn chỉ có thể <strong>Sửa / Xoá</strong> điểm của chính mình khi tháng còn đang mở.';
+      }
+    }
+
+    var missingUserTh = $('rep-missing-col-username');
+    if (missingUserTh) {
+      missingUserTh.classList.toggle('hidden', !rep.showUsernames);
+    }
+
+    // KPI tổng quan
+    var ov = rep.overview;
+    $('rep-ov-gv').textContent = ov.tongGV;
+    $('rep-ov-danha').textContent = ov.daNhap + ' / ' + ov.tongGV;
+    $('rep-ov-luot').textContent = ov.tongLuot + ' lượt nhập điểm';
+    $('rep-ov-chuanhap').textContent = ov.chuaNhap;
+    $('rep-ov-conlai').textContent = fmtNum(ov.tongConLai);
+    $('rep-ov-ct').textContent = 'Cộng +' + fmtNum(ov.tongCong) + ' / Trừ -' + fmtNum(ov.tongTru);
+
+    // Populate dropdown Tổ chuyên môn cho 3 bộ lọc
+    var deptOpts = ['<option value="all">Tất cả tổ chuyên môn</option>'].concat(
+      (rep.byDepartment || []).map(function(d) {
+        return '<option value="' + escapeHtml(d.toChuyenMon) + '">' + escapeHtml(d.toChuyenMon) + '</option>';
+      })
+    ).join('');
+
+    ['rep-filter-dept', 'rep-missing-dept', 'rep-entries-dept'].forEach(function(id) {
+      var el = $(id);
+      var oldVal = el.value;
+      el.innerHTML = deptOpts;
+      if (oldVal && Array.prototype.some.call(el.options, function(o) { return o.value === oldVal; })) {
+        el.value = oldVal;
+      }
+    });
+
+    renderReportTeachers();
+    renderReportDepartments();
+    renderReportMissing();
+    renderReportEntries();
+  }
+
+  function renderReportTeachers() {
+    var rep = state.rep;
+    if (!rep) return;
+    var q = removeVietnameseTones($('rep-search-teacher').value.trim());
+    var dept = $('rep-filter-dept').value || 'all';
+    var subStatus = $('rep-filter-submitted').value || 'all';
+
+    var list = (rep.byTeacher || []).filter(function(t) {
+      if (dept !== 'all' && t.toChuyenMon !== dept) return false;
+      if (subStatus === 'yes' && !t.daNhap) return false;
+      if (subStatus === 'no' && t.daNhap) return false;
+      if (q) {
+        var detailText = (t.chiTiet || []).map(function(c) { return c.text; }).join(' ');
+        var hay = removeVietnameseTones(t.maGV + ' ' + t.hoTen + ' ' + t.toChuyenMon + ' ' + detailText);
+        if (hay.indexOf(q) === -1) return false;
+      }
+      return true;
+    });
+
+    $('rep-teacher-count').textContent = 'Hiển thị ' + list.length + ' / ' + rep.byTeacher.length + ' giáo viên';
+    var tbody = $('rep-teachers-tbody');
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="10" class="empty-state">Không tìm thấy giáo viên phù hợp.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = list.map(function(t, idx) {
+      var statusBadge = t.daNhap
+        ? '<span class="pill pill-open">' + t.soLuot + ' lượt</span>'
+        : '<span class="pill pill-gray">0 lượt</span>';
+      var detailsHtml = (t.chiTiet && t.chiTiet.length > 0)
+        ? '<div class="detail-list">' + t.chiTiet.map(function(item) {
+            var isMinus = item.loai === 'Trừ';
+            var ptStr = (isMinus ? '-' : '+') + fmtNum(Math.abs(item.tongDiem));
+            var ptCls = isMinus ? 'text-minus' : 'text-plus';
+            var noteHtml = item.ghiChu ? (' <span class="muted">(' + escapeHtml(item.ghiChu) + ')</span>') : '';
+            return '<div class="detail-item">' + escapeHtml(item.noiDung) + ' <span class="' + ptCls + '">(' + escapeHtml(ptStr) + ')</span>' + noteHtml + '</div>';
+          }).join('') + '</div>'
+        : '<span class="muted small">--</span>';
+
+      return '<tr>' +
+        '<td class="text-center">' + (idx + 1) + '</td>' +
+        '<td><span class="code-pill">' + escapeHtml(t.maGV) + '</span></td>' +
+        '<td class="fw-bold">' + escapeHtml(t.hoTen) + '</td>' +
+        '<td>' + escapeHtml(t.toChuyenMon) + '</td>' +
+        '<td class="text-center">' + statusBadge + '</td>' +
+        '<td class="text-right text-plus">+' + fmtNum(t.tongCong) + '</td>' +
+        '<td class="text-right text-minus">-' + fmtNum(t.tongTru) + '</td>' +
+        '<td class="text-right text-primary">' + fmtNum(t.diemConLai) + '</td>' +
+        '<td>' + detailsHtml + '</td>' +
+        '<td class="text-center">' +
+          '<button type="button" class="btn btn-outline btn-sm" data-inspect-gv="' + escapeHtml(t.maGV) + '">' +
+            ((state.user && state.user.vaiTro === 'giaovien') ? 'Xem' : 'Xem / Sửa') +
+          '</button>' +
+        '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  function renderReportDepartments() {
+    var rep = state.rep;
+    if (!rep) return;
+    var tbody = $('rep-depts-tbody');
+    var list = rep.byDepartment || [];
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-state">Chưa có dữ liệu tổ chuyên môn.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map(function(d, idx) {
+      return '<tr>' +
+        '<td class="text-center">' + (idx + 1) + '</td>' +
+        '<td class="fw-bold">' + escapeHtml(d.toChuyenMon) + '</td>' +
+        '<td class="text-center">' + d.tongGV + '</td>' +
+        '<td class="text-center text-plus">' + d.daNhap + '</td>' +
+        '<td class="text-center text-minus">' + d.chuaNhap + '</td>' +
+        '<td class="text-right text-plus">+' + fmtNum(d.tongCong) + '</td>' +
+        '<td class="text-right text-minus">-' + fmtNum(d.tongTru) + '</td>' +
+        '<td class="text-right text-primary">' + fmtNum(d.diemConLai) + '</td>' +
+        '<td class="text-right fw-bold">' + fmtNum(d.diemTB) + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  function renderReportMissing() {
+    var rep = state.rep;
+    if (!rep) return;
+    var dept = $('rep-missing-dept').value || 'all';
+    var list = (rep.notSubmitted || []).filter(function(m) {
+      return dept === 'all' || m.toChuyenMon === dept;
+    });
+
+    var showUser = Boolean(rep.showUsernames);
+    $('rep-missing-count').textContent = 'Tổng cộng: ' + list.length + ' giáo viên chưa nhập (' + formatPeriodLabel(rep.selectedMonth) + ')';
+    var tbody = $('rep-missing-tbody');
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="' + (showUser ? 5 : 4) + '" class="empty-state">Tất cả giáo viên trong phạm vi lọc đã nhập điểm!</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = list.map(function(m, idx) {
+      return '<tr>' +
+        '<td class="text-center">' + (idx + 1) + '</td>' +
+        '<td><span class="code-pill">' + escapeHtml(m.maGV) + '</span></td>' +
+        '<td class="fw-bold">' + escapeHtml(m.hoTen) + '</td>' +
+        '<td>' + escapeHtml(m.toChuyenMon) + '</td>' +
+        (showUser ? '<td class="muted">' + escapeHtml(m.tenDangNhap || '(chưa cấp)') + '</td>' : '') +
+        '</tr>';
+    }).join('');
+  }
+
+  function renderReportEntries() {
+    var rep = state.rep;
+    if (!rep) return;
+    var q = removeVietnameseTones($('rep-entries-search').value.trim());
+    var dept = $('rep-entries-dept').value || 'all';
+    var loai = $('rep-entries-type').value || 'all';
+
+    var list = (rep.allEntries || []).filter(function(e) {
+      if (dept !== 'all' && e.toChuyenMon !== dept) return false;
+      if (loai !== 'all' && e.loai !== loai) return false;
+      if (q) {
+        var hay = removeVietnameseTones(e.maGV + ' ' + e.hoTen + ' ' + e.toChuyenMon + ' ' + e.maTC + ' ' + e.noiDung + ' ' + e.ghiChu);
+        if (hay.indexOf(q) === -1) return false;
+      }
+      return true;
+    });
+
+    $('rep-entries-count').textContent = 'Hiển thị ' + list.length + ' dòng điểm';
+    var tbody = $('rep-entries-tbody');
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty-state">Không có dòng điểm nào phù hợp.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = list.map(function(e) {
+      var isMinus = e.loai === 'Trừ';
+      var badge = isMinus ? '<span class="pill pill-closed">Trừ</span>' : '<span class="pill pill-open">Cộng</span>';
+      var pts = isMinus
+        ? '<span class="text-minus">-' + fmtNum(Math.abs(e.tongDiem)) + '</span>'
+        : '<span class="text-plus">+' + fmtNum(Math.abs(e.tongDiem)) + '</span>';
+
+      var actionCell = e.canManage
+        ? '<div class="toolbar-group" style="justify-content:center;">' +
+            '<button type="button" class="btn btn-outline btn-sm" data-edit-any="' + escapeHtml(e.id) + '">Sửa</button>' +
+            '<button type="button" class="btn btn-danger-outline btn-sm" data-del-any="' + escapeHtml(e.id) + '">Xoá</button>' +
+          '</div>'
+        : '<span class="muted small">Chỉ xem</span>';
+
+      var isAllPeriods = rep.selectedMonth === '__ALL__';
+      var timeHtml = isAllPeriods
+        ? ('<div><span class="code-pill">' + escapeHtml(formatPeriodLabel(e.thang)) + '</span></div><div class="mt-8" style="margin-top:3px;">' + escapeHtml(e.thoiGianNhap) + '</div>')
+        : escapeHtml(e.thoiGianNhap);
+
+      return '<tr>' +
+        '<td><div class="fw-bold">' + escapeHtml(e.hoTen) + '</div>' +
+          '<div class="small muted">' + escapeHtml(e.maGV + ' • ' + e.toChuyenMon) + '</div></td>' +
+        '<td>' + badge + '</td>' +
+        '<td><div class="fw-bold">' + formatEntryTitleHtml(e) + '</div>' +
+          (e.ghiChu ? '<div class="small muted">Ghi chú: ' + escapeHtml(e.ghiChu) + '</div>' : '') + '</td>' +
+        '<td class="text-right">' + pts + '</td>' +
+        '<td class="small muted">' + timeHtml + '</td>' +
+        '<td class="text-center">' + actionCell + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  function switchReportSubTab(sub) {
+    state.repSubTab = sub;
+    document.querySelectorAll('[data-rep-sub]').forEach(function(b) {
+      b.classList.toggle('active', b.dataset.repSub === sub);
+    });
+    ['teachers', 'depts', 'missing', 'entries'].forEach(function(k) {
+      $('rep-panel-' + k).classList.toggle('hidden', k !== sub);
+    });
+  }
+
+  function handleExportReport() {
+    if (!state.rep || !state.rep.selectedMonth) {
+      showToast('Chưa có tháng hợp lệ để xuất báo cáo.', 'error');
+      return;
+    }
+    var btn = $('btn-rep-export');
+    setBtnLoading(btn, true, 'Đang xuất...');
+    runGas('apiExportReportToSheet', state.token, state.rep.selectedMonth).then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) return;
+      if (!res || !res.ok) {
+        showToast((res && res.error) || 'Xuất báo cáo thất bại.', 'error');
+        return;
+      }
+      var box = $('rep-export-result');
+      box.innerHTML = 'Đã xuất thành công ra sheet <strong>' + escapeHtml(res.sheetName) + '</strong>: ' +
+        '<a href="' + escapeHtml(res.sheetUrl) + '" target="_blank" rel="noopener" style="font-weight:700;margin:0 8px;">Mở Google Sheet để in</a> | ' +
+        '<a href="' + escapeHtml(res.excelUrl) + '" target="_blank" rel="noopener" style="font-weight:700;margin-left:8px;">Tải file Excel (.xlsx)</a>';
+      box.classList.remove('hidden');
+      showToast('Đã xuất báo cáo ra sheet mới!', 'success');
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showToast(err.message, 'error');
+    });
+  }
+
+  /* ==========================================================================
+   * 6B. TAB XẾP HẠNG THI ĐUA
+   * ========================================================================== */
+
+  var RANKING_BASE_SCORE = 100;
+
+  function round2Client(n) {
+    return Math.round(Number(n || 0) * 100) / 100;
+  }
+
+  function computeTeacherRanking(teachers) {
+    var list = Array.isArray(teachers) ? teachers : [];
+    var items = [];
+
+    for (var i = 0; i < list.length; i++) {
+      var t = list[i];
+      if (!t) continue;
+      var conLai = round2Client(t.diemConLai);
+      items.push(Object.assign({}, t, {
+        diemConLai: conLai,
+        tongDiem: round2Client(RANKING_BASE_SCORE + conLai)
+      }));
+    }
+
+    items.sort(function(a, b) {
+      var diffScore = round2Client(b.tongDiem) - round2Client(a.tongDiem);
+      if (diffScore !== 0) return diffScore;
+      var diffPlus = round2Client(b.tongCong) - round2Client(a.tongCong);
+      if (diffPlus !== 0) return diffPlus;
+      var cmpName = String(a.hoTen || '').localeCompare(String(b.hoTen || ''), 'vi');
+      if (cmpName !== 0) return cmpName;
+      return String(a.maGV || '').localeCompare(String(b.maGV || ''));
+    });
+
+    var result = [];
+    var prevRank = 1;
+    for (var idx = 0; idx < items.length; idx++) {
+      var cur = items[idx];
+      var rankVal;
+      if (idx === 0) {
+        rankVal = 1;
+      } else if (round2Client(cur.tongDiem) === round2Client(items[idx - 1].tongDiem)) {
+        rankVal = prevRank;
+      } else {
+        rankVal = idx + 1;
+      }
+      prevRank = rankVal;
+      cur.rank = rankVal;
+      result.push(cur);
+    }
+
+    return result;
+  }
+
+  function loadRanking(requestedMonth) {
+    var btn = $('btn-rank-refresh');
+    setBtnLoading(btn, true, 'Đang tải...');
+    $('rank-export-result').classList.add('hidden');
+
+    runGas('apiGetReportData', state.token, requestedMonth || '').then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) return;
+      if (!res || !res.ok) {
+        showToast((res && res.error) || 'Không tải được bảng xếp hạng.', 'error');
+        return;
+      }
+      state.rank = res;
+      renderRanking();
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showToast(err.message, 'error');
+    });
+  }
+
+  function renderRanking() {
+    var rank = state.rank;
+    if (!rank) return;
+
+    var sel = $('rank-month-select');
+    var periodsArr = rank.periods || [];
+    if (periodsArr.length === 0) {
+      sel.innerHTML = '<option value="">Chưa có kỳ nào</option>';
+    } else {
+      var optsHtml = periodsArr.map(function(p) {
+        return '<option value="' + escapeHtml(p.thang) + '"' +
+          (p.thang === rank.selectedMonth ? ' selected' : '') + '>' +
+          escapeHtml(formatPeriodLabel(p.thang)) + ' (' + escapeHtml(p.trangThai) + ')</option>';
+      });
+      optsHtml.push(
+        '<option value="__ALL__"' + (rank.selectedMonth === '__ALL__' ? ' selected' : '') + '>Tất cả các kỳ (Tổng hợp)</option>'
+      );
+      sel.innerHTML = optsHtml.join('');
+    }
+
+    var badge = $('rank-period-badge');
+    if (rank.selectedMonth === '__ALL__') {
+      badge.textContent = 'Tổng hợp';
+      badge.className = 'pill pill-open';
+    } else {
+      badge.textContent = rank.trangThaiKy === 'Mở' ? 'Đang mở' : (rank.trangThaiKy === 'Chốt' ? 'Đã chốt' : '--');
+      badge.className = 'pill ' + (rank.trangThaiKy === 'Mở' ? 'pill-open' : (rank.trangThaiKy === 'Chốt' ? 'pill-closed' : 'pill-gray'));
+    }
+
+    var exportBtn = $('btn-rank-export');
+    if (exportBtn) {
+      exportBtn.classList.toggle('hidden', !rank.canExport);
+      if (rank.canExport) {
+        exportBtn.textContent = rank.exportScope
+          ? ('Xuất xếp hạng tổ ' + rank.exportScope)
+          : 'Xuất bảng xếp hạng (Sheet / Excel)';
+      }
+    }
+
+    var deptSelect = $('rank-filter-dept');
+    var oldDeptVal = deptSelect.value;
+    var deptOpts = ['<option value="all">Tất cả tổ chuyên môn</option>'].concat(
+      (rank.byDepartment || []).map(function(d) {
+        return '<option value="' + escapeHtml(d.toChuyenMon) + '">' + escapeHtml(d.toChuyenMon) + '</option>';
+      })
+    ).join('');
+    deptSelect.innerHTML = deptOpts;
+    if (oldDeptVal && Array.prototype.some.call(deptSelect.options, function(o) { return o.value === oldDeptVal; })) {
+      deptSelect.value = oldDeptVal;
+    }
+
+    var fullRanked = computeTeacherRanking(rank.byTeacher || []);
+    state.rank._ranked = fullRanked;
+
+    var myBadge = $('rank-my-badge');
+    if (myBadge) {
+      var myMa = state.user ? state.user.maGV : '';
+      var myRow = myMa ? fullRanked.find(function(t) { return t.maGV === myMa; }) : null;
+      if (myRow) {
+        myBadge.textContent = 'Hạng của bạn: #' + myRow.rank + ' / ' + fullRanked.length + ' (' + fmtNum(myRow.tongDiem) + ' điểm)';
+        myBadge.className = 'pill pill-open';
+        myBadge.classList.remove('hidden');
+      } else {
+        myBadge.classList.add('hidden');
+      }
+    }
+
+    renderRankingTeachers();
+  }
+
+  function renderRankingTeachers() {
+    var rank = state.rank;
+    if (!rank) return;
+
+    var fullRanked = rank._ranked || computeTeacherRanking(rank.byTeacher || []);
+    var q = removeVietnameseTones($('rank-search-teacher').value.trim());
+    var dept = $('rank-filter-dept').value || 'all';
+    var onlySubmitted = Boolean($('rank-only-submitted') && $('rank-only-submitted').checked);
+
+    var totalSubmitted = fullRanked.filter(function(t) { return t.daNhap; }).length;
+    var list = fullRanked.filter(function(t) {
+      if (onlySubmitted && !t.daNhap) return false;
+      if (dept !== 'all' && t.toChuyenMon !== dept) return false;
+      if (q) {
+        var detailText = (t.chiTiet || []).map(function(c) { return c.text; }).join(' ');
+        var hay = removeVietnameseTones(t.maGV + ' ' + t.hoTen + ' ' + t.toChuyenMon + ' ' + detailText);
+        if (hay.indexOf(q) === -1) return false;
+      }
+      return true;
+    });
+
+    var countText = 'Hiển thị ' + list.length + ' / ' + fullRanked.length + ' giáo viên (' + totalSubmitted + ' có cộng/trừ điểm)';
+    if (dept !== 'all' || q) {
+      countText += ' • Thứ hạng tính trên toàn trường';
+    }
+    $('rank-teacher-count').textContent = countText;
+
+    var tbody = $('rank-teachers-tbody');
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="9" class="empty-state">Không tìm thấy giáo viên phù hợp.</td></tr>';
+      return;
+    }
+
+    var myMa = state.user ? state.user.maGV : '';
+
+    tbody.innerHTML = list.map(function(t) {
+      var isMe = Boolean(myMa && t.maGV === myMa);
+      var rankHtml;
+      if (t.rank === 1) {
+        rankHtml = '<span class="rank-badge rank-badge-1">1</span>';
+      } else if (t.rank === 2) {
+        rankHtml = '<span class="rank-badge rank-badge-2">2</span>';
+      } else if (t.rank === 3) {
+        rankHtml = '<span class="rank-badge rank-badge-3">3</span>';
+      } else if (t.rank !== null && t.rank !== undefined) {
+        rankHtml = '<span class="rank-badge rank-badge-normal">' + t.rank + '</span>';
+      } else {
+        rankHtml = '<span class="muted">—</span>';
+      }
+
+      var statusBadge = t.daNhap
+        ? '<span class="pill pill-open">' + t.soLuot + ' lượt</span>'
+        : '<span class="pill pill-gray">0 lượt</span>';
+
+      var meTag = isMe ? '<span class="rank-me-tag">Bạn</span>' : '';
+      var hasDetails = Boolean(t.chiTiet && t.chiTiet.length > 0);
+      var eyeCell = hasDetails
+        ? ('<button type="button" class="btn-eye" data-rank-eye-gv="' + escapeHtml(t.maGV) +
+            '" title="Xem nội dung điểm cộng / trừ (' + t.chiTiet.length + ' mục)" aria-label="Xem nội dung điểm cộng trừ">' +
+            '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+              '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>' +
+            '</svg></button>')
+        : '<span class="muted">—</span>';
+
+      return '<tr' + (isMe ? ' class="rank-row-me"' : '') + '>' +
+        '<td class="text-center">' + rankHtml + '</td>' +
+        '<td><span class="code-pill">' + escapeHtml(t.maGV) + '</span></td>' +
+        '<td class="fw-bold">' + escapeHtml(t.hoTen) + meTag + '</td>' +
+        '<td>' + escapeHtml(t.toChuyenMon) + '</td>' +
+        '<td class="text-center">' + statusBadge + '</td>' +
+        '<td class="text-right text-plus">+' + fmtNum(t.tongCong) + '</td>' +
+        '<td class="text-right text-minus">-' + fmtNum(t.tongTru) + '</td>' +
+        '<td class="text-right rank-score-net">' + fmtNum(t.tongDiem) + '</td>' +
+        '<td class="text-center">' + eyeCell + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  function openRankDetailModal(maGV) {
+    if (!state.rank || !maGV) return;
+    var list = state.rank._ranked || computeTeacherRanking(state.rank.byTeacher || []);
+    var t = list.find(function(x) { return x.maGV === maGV; });
+    if (!t) return;
+
+    state.rankDetailMaGV = t.maGV;
+    $('rank-detail-title').textContent = t.hoTen + ' (' + t.maGV + ')';
+    $('rank-detail-sub').textContent = (t.toChuyenMon || '') + ' • ' + formatPeriodLabel(state.rank.selectedMonth);
+
+    $('rank-detail-summary').innerHTML =
+      '<div><strong>Hạng:</strong> <span class="rank-badge ' +
+        (t.rank <= 3 ? ('rank-badge-' + t.rank) : 'rank-badge-normal') + '">#' + escapeHtml(String(t.rank)) + '</span></div>' +
+      '<div><strong>Cộng:</strong> <span class="text-plus">+' + fmtNum(t.tongCong) + '</span></div>' +
+      '<div><strong>Trừ:</strong> <span class="text-minus">-' + fmtNum(t.tongTru) + '</span></div>' +
+      '<div><strong>Tổng điểm:</strong> <span class="text-primary fw-bold">' + fmtNum(t.tongDiem) + '</span></div>';
+
+    var items = t.chiTiet || [];
+    var isAllPeriods = state.rank.selectedMonth === '__ALL__';
+    if (items.length === 0) {
+      $('rank-detail-list').innerHTML = '<div class="empty-state">Giáo viên chưa có mục điểm cộng / trừ nào trong kỳ này.</div>';
+    } else {
+      $('rank-detail-list').innerHTML = items.map(function(item) {
+        var isMinus = item.loai === 'Trừ';
+        var ptStr = (isMinus ? '-' : '+') + fmtNum(Math.abs(item.tongDiem));
+        var ptCls = isMinus ? 'text-minus' : 'text-plus';
+        var periodTag = (isAllPeriods && item.thang)
+          ? ('<span class="code-pill" style="margin-right:6px;">' + escapeHtml(formatPeriodLabel(item.thang)) + '</span>')
+          : '';
+        var noteHtml = item.ghiChu
+          ? ('<div class="rank-detail-note">Ghi chú: ' + escapeHtml(item.ghiChu) + '</div>')
+          : '';
+        return '<div class="rank-detail-card' + (isMinus ? ' is-minus' : '') + '">' +
+          '<div class="rank-detail-card-head">' +
+            '<div class="fw-bold">' + periodTag + escapeHtml(item.noiDung) + '</div>' +
+            '<div class="' + ptCls + '" style="white-space:nowrap;">' + escapeHtml(ptStr) + '</div>' +
+          '</div>' +
+          noteHtml +
+        '</div>';
+      }).join('');
+    }
+
+    var role = state.user ? state.user.vaiTro : 'giaovien';
+    var manageBtn = $('btn-rank-detail-manage');
+    if (manageBtn) {
+      manageBtn.classList.toggle('hidden', role !== 'admin' && role !== 'quanly');
+    }
+
+    openModal('modal-rank-detail');
+  }
+
+  function handleExportRanking() {
+    if (!state.rank || !state.rank.selectedMonth) {
+      showToast('Chưa có kỳ hợp lệ để xuất bảng xếp hạng.', 'error');
+      return;
+    }
+    var btn = $('btn-rank-export');
+    var onlySubmitted = Boolean($('rank-only-submitted') && $('rank-only-submitted').checked);
+    setBtnLoading(btn, true, 'Đang xuất...');
+    runGas('apiExportRankingToSheet', state.token, state.rank.selectedMonth, onlySubmitted).then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) return;
+      if (!res || !res.ok) {
+        showToast((res && res.error) || 'Xuất bảng xếp hạng thất bại.', 'error');
+        return;
+      }
+      var box = $('rank-export-result');
+      box.innerHTML = 'Đã xuất thành công ra sheet <strong>' + escapeHtml(res.sheetName) + '</strong>: ' +
+        '<a href="' + escapeHtml(res.sheetUrl) + '" target="_blank" rel="noopener" style="font-weight:700;margin:0 8px;">Mở Google Sheet để in</a> | ' +
+        '<a href="' + escapeHtml(res.excelUrl) + '" target="_blank" rel="noopener" style="font-weight:700;margin-left:8px;">Tải file Excel (.xlsx)</a>';
+      box.classList.remove('hidden');
+      showToast('Đã xuất bảng xếp hạng ra sheet mới!', 'success');
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showToast(err.message, 'error');
+    });
+  }
+
+  /* ==========================================================================
+   * 7. TAB 3: QUẢN TRỊ HỆ THỐNG (CHỈ ADMIN)
+   * ========================================================================== */
+
+  function loadAdminData() {
+    var btn = $('btn-adm-refresh');
+    setBtnLoading(btn, true, 'Đang tải...');
+    runGas('apiGetAdminData', state.token).then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) return;
+      if (!res || !res.ok) {
+        showToast((res && res.error) || 'Không tải được dữ liệu quản trị.', 'error');
+        return;
+      }
+      state.adm = res;
+      var deptSel = $('adm-gv-dept-filter');
+      if (deptSel) {
+        var oldDept = deptSel.value;
+        var deptSet = {};
+        (res.teachers || []).forEach(function(u) {
+          if (u.toChuyenMon) deptSet[u.toChuyenMon] = true;
+        });
+        var depts = Object.keys(deptSet).sort(function(a, b) { return a.localeCompare(b, 'vi'); });
+        deptSel.innerHTML = ['<option value="all">Tất cả tổ chuyên môn</option>'].concat(
+          depts.map(function(d) { return '<option value="' + escapeHtml(d) + '">' + escapeHtml(d) + '</option>'; })
+        ).join('');
+        if (oldDept && Array.prototype.some.call(deptSel.options, function(o) { return o.value === oldDept; })) {
+          deptSel.value = oldDept;
+        }
+      }
+      renderAdminPeriods();
+      renderAdminCriteria();
+      renderAdminTeachers();
+      renderAdminLogs();
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showToast(err.message, 'error');
+    });
+  }
+
+  function switchAdminSubTab(sub) {
+    state.admSubTab = sub;
+    document.querySelectorAll('[data-adm-sub]').forEach(function(b) {
+      b.classList.toggle('active', b.dataset.admSub === sub);
+    });
+    ['periods', 'criteria', 'accounts', 'logs'].forEach(function(k) {
+      $('adm-panel-' + k).classList.toggle('hidden', k !== sub);
+    });
+  }
+
+  function renderAdminPeriods() {
+    var tbody = $('adm-periods-tbody');
+    var list = (state.adm && state.adm.periods) || [];
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty-state">Chưa có kỳ nhập điểm nào.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map(function(p) {
+      var isOpen = p.trangThai === 'Mở';
+      var badge = isOpen ? '<span class="pill pill-open">Đang mở</span>' : '<span class="pill pill-closed">Đã chốt</span>';
+      var nextStatus = isOpen ? 'Chốt' : 'Mở';
+      var btnCls = isOpen ? 'btn-danger-outline' : 'btn-plus';
+      var btnTxt = isOpen ? 'Chốt kỳ' : 'Mở lại kỳ';
+      return '<tr>' +
+        '<td class="fw-bold">' + escapeHtml(formatPeriodLabel(p.thang)) + '</td>' +
+        '<td>' + badge + '</td>' +
+        '<td class="small muted">' + escapeHtml(p.thoiGianCapNhat) + '</td>' +
+        '<td>' + escapeHtml(p.nguoiCapNhat) + '</td>' +
+        '<td class="text-center">' +
+          '<div class="toolbar-group" style="justify-content:center;">' +
+            '<button type="button" class="btn ' + btnCls + ' btn-sm" data-toggle-period="' + escapeHtml(p.thang) + '" data-next-status="' + nextStatus + '">' + btnTxt + '</button>' +
+            '<button type="button" class="btn btn-outline btn-sm" data-delete-period="' + escapeHtml(p.thang) + '">Xoá</button>' +
+          '</div>' +
+        '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  function renderAdminCriteria() {
+    var tbody = $('adm-criteria-tbody');
+    var list = (state.adm && state.adm.criteria) || [];
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty-state">Chưa có tiêu chí nào.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map(function(c) {
+      var isMinus = c.loai === 'Trừ';
+      var loaiBadge = isMinus ? '<span class="pill pill-closed">Trừ</span>' : '<span class="pill pill-open">Cộng</span>';
+      var stBadge = c.trangThai === 'Hoạt động'
+        ? '<span class="pill pill-open">Hoạt động</span>'
+        : '<span class="pill pill-gray">Ngừng</span>';
+      return '<tr>' +
+        '<td><span class="code-pill">' + escapeHtml(c.maTC) + '</span></td>' +
+        '<td>' + loaiBadge + '</td>' +
+        '<td>' + escapeHtml(c.noiDung) + '</td>' +
+        '<td class="text-right fw-bold">' + fmtNum(c.diem) + '</td>' +
+        '<td class="text-right">' + (c.toiDaMoiThang > 0 ? fmtNum(c.toiDaMoiThang) : '<span class="muted">KGH</span>') + '</td>' +
+        '<td>' + stBadge + '</td>' +
+        '<td class="text-center">' +
+          '<button type="button" class="btn btn-outline btn-sm" data-edit-tc="' + escapeHtml(c.maTC) + '">Sửa</button>' +
+        '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  function renderAdminTeachers() {
+    var tbody = $('adm-teachers-tbody');
+    var all = (state.adm && state.adm.teachers) || [];
+    var q = removeVietnameseTones($('adm-gv-search').value.trim());
+    var roleFilter = $('adm-gv-role-filter').value || 'all';
+    var deptFilter = $('adm-gv-dept-filter') ? ($('adm-gv-dept-filter').value || 'all') : 'all';
+    var loginFilter = $('adm-gv-login-filter') ? ($('adm-gv-login-filter').value || 'all') : 'all';
+
+    var activeUsers = all.filter(function(u) { return u.trangThai === 'Hoạt động'; });
+    var activeLogged = activeUsers.filter(function(u) { return u.hasLoggedIn; }).length;
+    var activeNever = activeUsers.length - activeLogged;
+    var summaryEl = $('adm-login-summary');
+    if (summaryEl) {
+      summaryEl.innerHTML =
+        'Tài khoản đang hoạt động: <strong>' + activeUsers.length + '</strong>' +
+        ' • Đã đăng nhập: <strong class="text-plus">' + activeLogged + '</strong>' +
+        ' • Chưa đăng nhập: <strong class="text-minus">' + activeNever + '</strong>';
+    }
+
+    var list = all.filter(function(u) {
+      if (roleFilter !== 'all' && u.vaiTro !== roleFilter) return false;
+      if (deptFilter !== 'all' && u.toChuyenMon !== deptFilter) return false;
+      if (loginFilter === 'never' && u.hasLoggedIn) return false;
+      if (loginFilter === 'logged' && !u.hasLoggedIn) return false;
+      if (q) {
+        var hay = removeVietnameseTones(u.maGV + ' ' + u.hoTen + ' ' + u.toChuyenMon + ' ' + u.tenDangNhap);
+        if (hay.indexOf(q) === -1) return false;
+      }
+      return true;
+    });
+
+    $('adm-gv-count').textContent = 'Hiển thị ' + list.length + ' / ' + all.length + ' giáo viên';
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty-state">Không có tài khoản phù hợp.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = list.map(function(u) {
+      var isSelf = state.user && u.maGV === state.user.maGV;
+      var accInfo = u.hasAccount
+        ? '<div><span class="code-pill">' + escapeHtml(u.tenDangNhap) + '</span></div>' +
+          (u.matKhauBanDau
+            ? '<div class="small muted">MK ban đầu: <span class="code-pill">' + escapeHtml(u.matKhauBanDau) + '</span></div>'
+            : '<div class="small muted">Đã đổi mật khẩu</div>')
+        : '<span class="pill pill-warn">Chưa tạo TK</span>';
+
+      var loginCell = u.hasLoggedIn
+        ? ('<span class="pill pill-open">Đã đăng nhập</span>' +
+           '<div class="small muted" style="margin-top:3px;">' + escapeHtml(u.lastLoginAt || '') +
+           (u.loginCount ? (' (' + u.loginCount + ' lần)') : '') + '</div>')
+        : (u.hasAccount
+            ? '<span class="pill pill-warn">Chưa đăng nhập</span>'
+            : '<span class="pill pill-gray">Chưa tạo TK</span>');
+
+      var roleSelect = isSelf
+        ? '<span class="role-tag role-admin">Admin (Bạn)</span>'
+        : '<select class="form-control" style="min-height:32px;padding:4px 8px;width:125px;" data-role-select="' + escapeHtml(u.maGV) + '">' +
+            '<option value="giaovien"' + (u.vaiTro === 'giaovien' ? ' selected' : '') + '>Giáo viên</option>' +
+            '<option value="quanly"' + (u.vaiTro === 'quanly' ? ' selected' : '') + '>Quản lý</option>' +
+            '<option value="admin"' + (u.vaiTro === 'admin' ? ' selected' : '') + '>Admin</option>' +
+          '</select>';
+
+      var active = u.trangThai === 'Hoạt động';
+      var stBadge = active ? '<span class="pill pill-open">Hoạt động</span>' : '<span class="pill pill-closed">Đã khóa</span>';
+
+      var actions = isSelf
+        ? '<span class="muted small">--</span>'
+        : '<div class="toolbar-group" style="justify-content:center;">' +
+            (u.hasAccount ? '<button type="button" class="btn btn-outline btn-sm" data-reset-pwd="' + escapeHtml(u.maGV) + '">Đặt lại MK</button>' : '') +
+            '<button type="button" class="btn ' + (active ? 'btn-danger-outline' : 'btn-plus') + ' btn-sm" data-toggle-user="' + escapeHtml(u.maGV) + '" data-next-st="' + (active ? 'Khóa' : 'Hoạt động') + '">' +
+              (active ? 'Khoá' : 'Mở khoá') +
+            '</button>' +
+          '</div>';
+
+      return '<tr>' +
+        '<td><span class="code-pill">' + escapeHtml(u.maGV) + '</span></td>' +
+        '<td><div class="fw-bold">' + escapeHtml(u.hoTen) + '</div><div class="small muted">' + escapeHtml(u.toChuyenMon) + '</div></td>' +
+        '<td>' + accInfo + '</td>' +
+        '<td>' + loginCell + '</td>' +
+        '<td>' + roleSelect + '</td>' +
+        '<td>' + stBadge + '</td>' +
+        '<td class="text-center">' + actions + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  function handleCopyNeverLoggedIn() {
+    if (!state.adm) return;
+    var deptFilter = $('adm-gv-dept-filter') ? ($('adm-gv-dept-filter').value || 'all') : 'all';
+    var list = (state.adm.teachers || []).filter(function(u) {
+      if (u.trangThai !== 'Hoạt động') return false;
+      if (deptFilter !== 'all' && u.toChuyenMon !== deptFilter) return false;
+      return !u.hasLoggedIn;
+    });
+
+    if (list.length === 0) {
+      showToast('Tất cả giáo viên trong phạm vi chọn đã đăng nhập!', 'info');
+      return;
+    }
+
+    var scopeLabel = deptFilter === 'all' ? 'Toàn trường' : ('Tổ ' + deptFilter);
+    var lines = ['Danh sách tài khoản chưa đăng nhập web app (' + scopeLabel + ' - ' + list.length + ' GV):'];
+    list.forEach(function(u, i) {
+      if (u.hasAccount) {
+        var pwdNote = u.matKhauBanDau ? ('MK ban đầu: ' + u.matKhauBanDau) : 'Đã đổi MK';
+        lines.push((i + 1) + '. ' + u.hoTen + ' (' + u.toChuyenMon + ') — TK: ' + u.tenDangNhap + ' | ' + pwdNote);
+      } else {
+        lines.push((i + 1) + '. ' + u.hoTen + ' (' + u.toChuyenMon + ') — Chưa khởi tạo tài khoản');
+      }
+    });
+    copyText(lines.join('\n'));
+  }
+
+  function renderAdminLogs() {
+    var tbody = $('adm-logs-tbody');
+    var all = (state.adm && state.adm.recentLogs) || [];
+    var q = removeVietnameseTones($('adm-log-search').value.trim());
+
+    var list = all.filter(function(l) {
+      if (!q) return true;
+      return removeVietnameseTones(l.thoiGian + ' ' + l.maGV + ' ' + l.hanhDong + ' ' + l.chiTiet).indexOf(q) !== -1;
+    });
+
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty-state">Chưa có nhật ký.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map(function(l) {
+      return '<tr>' +
+        '<td class="small muted" style="white-space:nowrap;">' + escapeHtml(l.thoiGian) + '</td>' +
+        '<td><span class="code-pill">' + escapeHtml(l.maGV) + '</span></td>' +
+        '<td class="fw-bold small">' + escapeHtml(l.hanhDong) + '</td>' +
+        '<td class="small">' + escapeHtml(l.chiTiet) + '</td>' +
+        '</tr>';
+    }).join('');
+  }
+
+  function handleCreatePeriod(e) {
+    e.preventDefault();
+    var thang = $('adm-new-month').value.trim();
+    var st = $('adm-new-month-status').value;
+    var btn = $('btn-create-period');
+    setBtnLoading(btn, true, 'Đang tạo...');
+    runGas('apiAdminCreatePeriod', state.token, thang, st).then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) return;
+      if (!res || !res.ok) {
+        showToast((res && res.error) || 'Không thể tạo tháng.', 'error');
+        return;
+      }
+      $('adm-new-month').value = '';
+      showToast(res.message, 'success');
+      loadAdminData();
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showToast(err.message, 'error');
+    });
+  }
+
+  function openCriterionModal(tc) {
+    showBoxError('tc-error', '');
+    if (tc) {
+      $('tc-modal-title').textContent = 'Cập nhật tiêu chí ' + tc.maTC;
+      $('tc-is-edit').value = '1';
+      $('tc-ma').value = tc.maTC;
+      $('tc-ma').disabled = true;
+      $('tc-loai').value = tc.loai;
+      $('tc-noidung').value = tc.noiDung;
+      $('tc-diem').value = tc.diem;
+      $('tc-toida').value = tc.toiDaMoiThang;
+      $('tc-trangthai').value = tc.trangThai;
+    } else {
+      $('tc-modal-title').textContent = 'Thêm tiêu chí mới';
+      $('tc-is-edit').value = '0';
+      $('form-criterion').reset();
+      $('tc-ma').disabled = false;
+      $('tc-toida').value = '0';
+      $('tc-trangthai').value = 'Hoạt động';
+    }
+    openModal('modal-criterion');
+  }
+
+  function handleSaveCriterion(e) {
+    e.preventDefault();
+    showBoxError('tc-error', '');
+    var btn = $('btn-save-tc');
+    var payload = {
+      isEdit: $('tc-is-edit').value === '1',
+      maTC: $('tc-ma').value.trim(),
+      loai: $('tc-loai').value,
+      noiDung: $('tc-noidung').value.trim(),
+      diem: Number($('tc-diem').value),
+      toiDaMoiThang: Number($('tc-toida').value || 0),
+      trangThai: $('tc-trangthai').value
+    };
+
+    setBtnLoading(btn, true, 'Đang lưu...');
+    runGas('apiAdminSaveCriterion', state.token, payload).then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) return;
+      if (!res || !res.ok) {
+        showBoxError('tc-error', (res && res.error) || 'Không thể lưu tiêu chí.');
+        return;
+      }
+      closeModal('modal-criterion');
+      showToast(res.message, 'success');
+      loadAdminData();
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showBoxError('tc-error', err.message);
+    });
+  }
+
+  function handleAddTeacher(e) {
+    e.preventDefault();
+    showBoxError('gv-error', '');
+    var btn = $('btn-save-gv');
+    var payload = {
+      maGV: $('gv-ma').value.trim(),
+      hoTen: $('gv-hoten').value.trim(),
+      toChuyenMon: $('gv-to').value.trim(),
+      tenDangNhap: $('gv-user').value.trim(),
+      vaiTro: $('gv-role').value
+    };
+    setBtnLoading(btn, true, 'Đang tạo...');
+    runGas('apiAdminAddTeacher', state.token, payload).then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) return;
+      if (!res || !res.ok) {
+        showBoxError('gv-error', (res && res.error) || 'Không thể thêm giáo viên.');
+        return;
+      }
+      closeModal('modal-add-teacher');
+      $('form-add-teacher').reset();
+      showToast(res.message, 'success');
+      showCredsModal('Đã tạo tài khoản giáo viên mới', [res.created]);
+      loadAdminData();
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showBoxError('gv-error', err.message);
+    });
+  }
+
+  function handleGenerateMissingAccounts() {
+    var btn = $('btn-gen-missing-acc');
+    setBtnLoading(btn, true, 'Đang sinh tài khoản...');
+    runGas('apiAdminGenerateMissingAccounts', state.token).then(function(res) {
+      setBtnLoading(btn, false);
+      if (handleAuthFailureIfNeeded(res)) return;
+      if (!res || !res.ok) {
+        showToast((res && res.error) || 'Lỗi tạo tài khoản.', 'error');
+        return;
+      }
+      if (!res.created || res.created.length === 0) {
+        showToast('Không có dòng trống nào cần tạo tài khoản.', 'info');
+        return;
+      }
+      showToast('Đã tạo ' + res.created.length + ' tài khoản mới!', 'success');
+      showCredsModal('Danh sách ' + res.created.length + ' tài khoản vừa tạo', res.created.map(function(c) {
+        return { maGV: c.maGV, hoTen: c.hoTen, tenDangNhap: c.tenDangNhap, tempPassword: c.matKhauBanDau };
+      }));
+      loadAdminData();
+    }).catch(function(err) {
+      setBtnLoading(btn, false);
+      showToast(err.message, 'error');
+    });
+  }
+
+  function showCredsModal(title, list) {
+    $('creds-title').textContent = title;
+    var lines = [];
+    var html = list.map(function(item) {
+      lines.push(item.maGV + ' - ' + item.hoTen + ' | TK: ' + item.tenDangNhap + ' | MK: ' + item.tempPassword);
+      return '<div style="padding:6px 0;border-bottom:1px solid #e2e8f0;">' +
+        '<strong>' + escapeHtml(item.hoTen) + ' (' + escapeHtml(item.maGV) + ')</strong><br>' +
+        'Tên đăng nhập: <span class="code-pill">' + escapeHtml(item.tenDangNhap) + '</span> • ' +
+        'Mật khẩu tạm: <span class="code-pill">' + escapeHtml(item.tempPassword) + '</span>' +
+        '</div>';
+    }).join('');
+    $('creds-content').innerHTML = html +
+      '<div class="small muted mt-8">Giáo viên sẽ bắt buộc đổi mật khẩu mới ở lần đăng nhập tiếp theo.</div>';
+    state.lastCredsText = lines.join('\n');
+    openModal('modal-creds');
+  }
+
+  /* ==========================================================================
+   * 8. GẮN SỰ KIỆN (EVENT DELEGATION)
+   * ========================================================================== */
+
+  function bindEvents() {
+    $('form-login').addEventListener('submit', handleLoginSubmit);
+    $('form-force-pwd').addEventListener('submit', handleForcePwdSubmit);
+    $('form-change-pwd').addEventListener('submit', handleVoluntaryPwdSubmit);
+    $('btn-force-logout').addEventListener('click', handleLogout);
+    $('btn-logout').addEventListener('click', handleLogout);
+
+    $('btn-open-changepwd').addEventListener('click', function() {
+      showBoxError('cp-error', '');
+      $('form-change-pwd').reset();
+      openModal('modal-changepwd');
+    });
+
+    // Chuyển tab chính
+    document.querySelectorAll('[data-main-tab]').forEach(function(btn) {
+      btn.addEventListener('click', function() {
+        switchMainTab(btn.dataset.mainTab);
+      });
+    });
+
+    // Tab Nhập điểm
+    $('ws-month-select').addEventListener('change', function() {
+      loadWorkspace(this.value, state.selectedTargetMaGV);
+    });
+    $('btn-ws-refresh').addEventListener('click', function() {
+      loadWorkspace($('ws-month-select').value, state.selectedTargetMaGV);
+    });
+
+    $('ws-proxy-dept').addEventListener('change', renderProxyTeacherSelector);
+    $('ws-proxy-search').addEventListener('input', renderProxyTeacherSelector);
+    $('ws-proxy-teacher').addEventListener('change', function() {
+      resetEntryRows('plus');
+      resetEntryRows('minus');
+      loadWorkspace($('ws-month-select').value, this.value);
+    });
+    $('btn-proxy-back-self').addEventListener('click', function() {
+      $('ws-proxy-dept').value = 'all';
+      $('ws-proxy-search').value = '';
+      resetEntryRows('plus');
+      resetEntryRows('minus');
+      loadWorkspace($('ws-month-select').value, state.user ? state.user.maGV : '');
+    });
+
+    ['plus', 'minus'].forEach(function(kind) {
+      $('btn-add-' + kind + '-row').addEventListener('click', function() {
+        addEntryRow(kind);
+      });
+      var box = $(kind + '-rows');
+      box.addEventListener('input', function(e) {
+        var row = e.target.closest('.entry-row');
+        if (row) row.classList.remove('entry-row-error');
+        updateScorePreview(kind);
+      });
+      box.addEventListener('click', function(e) {
+        var rmBtn = e.target.closest('.btn-remove-row');
+        if (!rmBtn) return;
+        var row = rmBtn.closest('.entry-row');
+        if (!row || box.querySelectorAll('.entry-row').length <= 1) return;
+        box.removeChild(row);
+        syncEntryRowsUI(kind);
+        updateScorePreview(kind);
+      });
+      box.addEventListener('keydown', function(e) {
+        if (e.key === 'Enter' && e.target && e.target.tagName === 'INPUT') {
+          e.preventDefault();
+        }
+      });
+    });
+
+    $('form-plus').addEventListener('submit', function(e) { handleSaveScore('plus', e); });
+    $('form-minus').addEventListener('submit', function(e) { handleSaveScore('minus', e); });
+
+    document.querySelectorAll('[data-my-filter]').forEach(function(btn) {
+      btn.addEventListener('click', function() {
+        state.myFilter = btn.dataset.myFilter;
+        document.querySelectorAll('[data-my-filter]').forEach(function(b) {
+          b.classList.toggle('active', b === btn);
+        });
+        renderMyScoresTable();
+      });
+    });
+
+    // Sửa / Xoá điểm trong Tab 1 (của tôi hoặc nhập hộ)
+    $('my-scores-tbody').addEventListener('click', function(e) {
+      if (!state.ws) return;
+      var editBtn = e.target.closest('[data-edit-own]');
+      if (editBtn) {
+        var editItem = state.ws.myScores.find(function(x) { return x.id === editBtn.dataset.editOwn; });
+        if (editItem) {
+          var isOtherEdit = Boolean(state.user && editItem.maGV !== state.user.maGV);
+          openEditScoreModal(editItem, isOtherEdit);
+        }
+        return;
+      }
+      var btn = e.target.closest('[data-del-own]');
+      if (!btn) return;
+      var id = btn.dataset.delOwn;
+      var item = state.ws.myScores.find(function(x) { return x.id === id; });
+      if (item) {
+        var isOtherDel = Boolean(state.user && item.maGV !== state.user.maGV);
+        openDeleteModal(item, isOtherDel);
+      }
+    });
+
+    $('form-edit-score').addEventListener('submit', handleConfirmEditScore);
+    $('btn-confirm-delete').addEventListener('click', handleConfirmDelete);
+
+    // Tab Báo cáo
+    $('rep-month-select').addEventListener('change', function() { loadReport(this.value); });
+    $('btn-rep-refresh').addEventListener('click', function() { loadReport($('rep-month-select').value); });
+    $('btn-rep-export').addEventListener('click', handleExportReport);
+
+    document.querySelectorAll('[data-rep-sub]').forEach(function(btn) {
+      btn.addEventListener('click', function() { switchReportSubTab(btn.dataset.repSub); });
+    });
+
+    $('rep-search-teacher').addEventListener('input', renderReportTeachers);
+    $('rep-filter-dept').addEventListener('change', renderReportTeachers);
+    $('rep-filter-submitted').addEventListener('change', renderReportTeachers);
+    $('rep-missing-dept').addEventListener('change', renderReportMissing);
+    $('rep-entries-search').addEventListener('input', renderReportEntries);
+    $('rep-entries-dept').addEventListener('change', renderReportEntries);
+    $('rep-entries-type').addEventListener('change', renderReportEntries);
+
+    $('btn-copy-missing').addEventListener('click', function() {
+      if (!state.rep) return;
+      var dept = $('rep-missing-dept').value || 'all';
+      var list = (state.rep.notSubmitted || []).filter(function(m) {
+        return dept === 'all' || m.toChuyenMon === dept;
+      });
+      if (list.length === 0) {
+        showToast('Không có giáo viên nào chưa nhập.', 'info');
+        return;
+      }
+      var lines = ['Danh sách GV chưa nhập điểm thi đua (' + formatPeriodLabel(state.rep.selectedMonth) + ' - ' + list.length + ' GV):'];
+      list.forEach(function(m, i) {
+        lines.push((i + 1) + '. ' + m.hoTen + ' (' + m.toChuyenMon + ')');
+      });
+      copyText(lines.join('\n'));
+    });
+
+    // Bấm "Xem / Xoá" một giáo viên từ bảng tổng hợp -> chuyển sang sub-tab Chi tiết lọc sẵn GV đó
+    $('rep-teachers-tbody').addEventListener('click', function(e) {
+      var btn = e.target.closest('[data-inspect-gv]');
+      if (!btn) return;
+      $('rep-entries-search').value = btn.dataset.inspectGv;
+      $('rep-entries-dept').value = 'all';
+      $('rep-entries-type').value = 'all';
+      switchReportSubTab('entries');
+      renderReportEntries();
+    });
+
+    // Quản lý tổ / Admin / Chủ sở hữu sửa hoặc xoá dòng điểm trong Bảng điểm toàn trường
+    $('rep-entries-tbody').addEventListener('click', function(e) {
+      if (!state.rep) return;
+      var editBtn = e.target.closest('[data-edit-any]');
+      if (editBtn) {
+        var editItem = state.rep.allEntries.find(function(x) { return x.id === editBtn.dataset.editAny; });
+        if (!editItem || !editItem.canManage) return;
+        var isOtherEdit = state.user && editItem.maGV !== state.user.maGV;
+        openEditScoreModal(editItem, isOtherEdit);
+        return;
+      }
+      var btn = e.target.closest('[data-del-any]');
+      if (!btn) return;
+      var id = btn.dataset.delAny;
+      var item = state.rep.allEntries.find(function(x) { return x.id === id; });
+      if (!item || !item.canManage) return;
+      var isOther = state.user && item.maGV !== state.user.maGV;
+      openDeleteModal(item, isOther);
+    });
+
+    // Tab Xếp hạng thi đua
+    $('rank-month-select').addEventListener('change', function() { loadRanking(this.value); });
+    $('btn-rank-refresh').addEventListener('click', function() { loadRanking($('rank-month-select').value); });
+    $('btn-rank-export').addEventListener('click', handleExportRanking);
+    $('rank-search-teacher').addEventListener('input', renderRankingTeachers);
+    $('rank-filter-dept').addEventListener('change', renderRankingTeachers);
+    $('rank-only-submitted').addEventListener('change', renderRankingTeachers);
+
+    $('rank-teachers-tbody').addEventListener('click', function(e) {
+      var btn = e.target.closest('[data-rank-eye-gv]');
+      if (!btn || !state.rank) return;
+      openRankDetailModal(btn.dataset.rankEyeGv);
+    });
+
+    $('btn-rank-detail-manage').addEventListener('click', function() {
+      if (!state.rank || !state.rankDetailMaGV) return;
+      var maGV = state.rankDetailMaGV;
+      closeModal('modal-rank-detail');
+      state.rep = state.rank;
+      state.activeMainTab = 'report';
+      document.querySelectorAll('[data-main-tab]').forEach(function(b) {
+        b.classList.toggle('active', b.dataset.mainTab === 'report');
+      });
+      $('tab-score').classList.add('hidden');
+      $('tab-ranking').classList.add('hidden');
+      $('tab-admin').classList.add('hidden');
+      $('tab-report').classList.remove('hidden');
+      renderReport();
+      $('rep-entries-search').value = maGV;
+      $('rep-entries-dept').value = 'all';
+      $('rep-entries-type').value = 'all';
+      switchReportSubTab('entries');
+      renderReportEntries();
+    });
+
+    $('modal-rank-detail').addEventListener('click', function(e) {
+      if (e.target === $('modal-rank-detail')) {
+        closeModal('modal-rank-detail');
+      }
+    });
+
+    // Tab Quản trị
+    document.querySelectorAll('[data-adm-sub]').forEach(function(btn) {
+      btn.addEventListener('click', function() { switchAdminSubTab(btn.dataset.admSub); });
+    });
+    $('btn-adm-refresh').addEventListener('click', loadAdminData);
+    $('form-new-period').addEventListener('submit', handleCreatePeriod);
+    $('btn-open-add-tc').addEventListener('click', function() { openCriterionModal(null); });
+    $('form-criterion').addEventListener('submit', handleSaveCriterion);
+    $('btn-open-add-gv').addEventListener('click', function() {
+      showBoxError('gv-error', '');
+      $('form-add-teacher').reset();
+      openModal('modal-add-teacher');
+    });
+    $('form-add-teacher').addEventListener('submit', handleAddTeacher);
+    $('btn-gen-missing-acc').addEventListener('click', handleGenerateMissingAccounts);
+    $('btn-copy-never-login').addEventListener('click', handleCopyNeverLoggedIn);
+    $('adm-gv-search').addEventListener('input', renderAdminTeachers);
+    $('adm-gv-dept-filter').addEventListener('change', renderAdminTeachers);
+    $('adm-gv-login-filter').addEventListener('change', renderAdminTeachers);
+    $('adm-gv-role-filter').addEventListener('change', renderAdminTeachers);
+    $('adm-log-search').addEventListener('input', renderAdminLogs);
+
+    // Đổi trạng thái kỳ Mở <-> Chốt & Xoá kỳ trống
+    $('adm-periods-tbody').addEventListener('click', function(e) {
+      var delBtn = e.target.closest('[data-delete-period]');
+      if (delBtn) {
+        var delThang = delBtn.dataset.deletePeriod;
+        var delLabel = formatPeriodLabel(delThang);
+        openConfirmModal(
+          'Xoá kỳ "' + delLabel + '"',
+          'Bạn có chắc muốn xoá kỳ "' + delLabel + '"? Chỉ xoá được khi kỳ này chưa có dòng điểm nào.',
+          'Xoá kỳ',
+          'btn-minus',
+          function() {
+            return runGas('apiAdminDeletePeriod', state.token, delThang).then(function(res) {
+              if (handleAuthFailureIfNeeded(res)) return;
+              if (!res || !res.ok) {
+                showToast((res && res.error) || 'Không thể xoá kỳ.', 'error');
+                return;
+              }
+              showToast(res.message, 'success');
+              loadAdminData();
+            });
+          }
+        );
+        return;
+      }
+
+      var btn = e.target.closest('[data-toggle-period]');
+      if (!btn) return;
+      var thang = btn.dataset.togglePeriod;
+      var label = formatPeriodLabel(thang);
+      var nextStatus = btn.dataset.nextStatus;
+      var msg = nextStatus === 'Chốt'
+        ? ('Chốt kỳ "' + label + '"? Sau khi chốt, giáo viên chỉ được xem và không thể tự nhập/sửa/xoá điểm của kỳ này.')
+        : ('Mở lại kỳ "' + label + '"? Giáo viên sẽ có thể nhập, sửa và xoá điểm của kỳ này.');
+      openConfirmModal(
+        (nextStatus === 'Chốt' ? 'Chốt' : 'Mở lại') + ' ' + label,
+        msg,
+        nextStatus === 'Chốt' ? 'Chốt kỳ' : 'Mở lại kỳ',
+        nextStatus === 'Chốt' ? 'btn-minus' : 'btn-plus',
+        function() {
+          return runGas('apiAdminSetPeriodStatus', state.token, thang, nextStatus).then(function(res) {
+            if (handleAuthFailureIfNeeded(res)) return;
+            if (!res || !res.ok) {
+              showToast((res && res.error) || 'Lỗi cập nhật trạng thái kỳ.', 'error');
+              return;
+            }
+            showToast(res.message, 'success');
+            loadAdminData();
+          });
+        }
+      );
+    });
+
+    // Sửa tiêu chí
+    $('adm-criteria-tbody').addEventListener('click', function(e) {
+      var btn = e.target.closest('[data-edit-tc]');
+      if (!btn || !state.adm) return;
+      var tc = state.adm.criteria.find(function(c) { return c.maTC === btn.dataset.editTc; });
+      if (tc) openCriterionModal(tc);
+    });
+
+    // Tài khoản: Đổi vai trò, Đặt lại MK, Khoá/Mở khoá
+    $('adm-teachers-tbody').addEventListener('change', function(e) {
+      var sel = e.target.closest('[data-role-select]');
+      if (!sel) return;
+      var maGV = sel.dataset.roleSelect;
+      var newRole = sel.value;
+      sel.disabled = true;
+      runGas('apiAdminUpdateRole', state.token, maGV, newRole).then(function(res) {
+        sel.disabled = false;
+        if (handleAuthFailureIfNeeded(res)) return;
+        if (!res || !res.ok) {
+          showToast((res && res.error) || 'Không đổi được vai trò.', 'error');
+          loadAdminData();
+          return;
+        }
+        showToast(res.message, 'success');
+        loadAdminData();
+      }).catch(function(err) {
+        sel.disabled = false;
+        showToast(err.message, 'error');
+        loadAdminData();
+      });
+    });
+
+    $('adm-teachers-tbody').addEventListener('click', function(e) {
+      var resetBtn = e.target.closest('[data-reset-pwd]');
+      if (resetBtn) {
+        var maGV = resetBtn.dataset.resetPwd;
+        var gvObj = state.adm && state.adm.teachers.find(function(u) { return u.maGV === maGV; });
+        var label = gvObj ? (gvObj.hoTen + ' (' + gvObj.maGV + ')') : maGV;
+        openConfirmModal(
+          'Đặt lại mật khẩu',
+          'Đặt lại mật khẩu cho giáo viên ' + label + '? Mật khẩu cũ và các phiên đang đăng nhập sẽ bị huỷ ngay lập tức.',
+          'Đặt lại mật khẩu',
+          'btn-primary',
+          function() {
+            return runGas('apiAdminResetPassword', state.token, maGV).then(function(res) {
+              if (handleAuthFailureIfNeeded(res)) return;
+              if (!res || !res.ok) {
+                showToast((res && res.error) || 'Đặt lại mật khẩu thất bại.', 'error');
+                return;
+              }
+              showToast('Đã đặt lại mật khẩu cho ' + res.hoTen, 'success');
+              showCredsModal('Mật khẩu tạm mới', [res]);
+              loadAdminData();
+            });
+          }
+        );
+        return;
+      }
+
+      var toggleBtn = e.target.closest('[data-toggle-user]');
+      if (toggleBtn) {
+        var targetMa = toggleBtn.dataset.toggleUser;
+        var nextSt = toggleBtn.dataset.nextSt;
+        var gvTarget = state.adm && state.adm.teachers.find(function(u) { return u.maGV === targetMa; });
+        var tLabel = gvTarget ? (gvTarget.hoTen + ' (' + gvTarget.maGV + ')') : targetMa;
+        openConfirmModal(
+          (nextSt === 'Khóa' ? 'Khoá' : 'Mở khoá') + ' tài khoản',
+          'Bạn có chắc muốn chuyển trạng thái tài khoản ' + tLabel + ' sang "' + nextSt + '"?',
+          nextSt === 'Khóa' ? 'Khoá tài khoản' : 'Mở khoá',
+          nextSt === 'Khóa' ? 'btn-minus' : 'btn-plus',
+          function() {
+            return runGas('apiAdminUpdateUserStatus', state.token, targetMa, nextSt).then(function(res) {
+              if (handleAuthFailureIfNeeded(res)) return;
+              if (!res || !res.ok) {
+                showToast((res && res.error) || 'Không cập nhật được trạng thái.', 'error');
+                return;
+              }
+              showToast(res.message, 'success');
+              loadAdminData();
+            });
+          }
+        );
+      }
+    });
+
+    $('btn-confirm-ok').addEventListener('click', function() {
+      var fn = state.confirmAction;
+      if (!fn) {
+        closeModal('modal-confirm');
+        return;
+      }
+      var btn = $('btn-confirm-ok');
+      setBtnLoading(btn, true, 'Đang xử lý...');
+      Promise.resolve().then(fn).then(function() {
+        setBtnLoading(btn, false);
+        state.confirmAction = null;
+        closeModal('modal-confirm');
+      }).catch(function(err) {
+        setBtnLoading(btn, false);
+        showToast((err && err.message) || 'Đã xảy ra lỗi.', 'error');
+      });
+    });
+
+    // Nút Hiện/Ẩn mật khẩu + Đóng modal + Copy thông tin TK
+    document.addEventListener('click', function(e) {
+      var pwdBtn = e.target.closest('[data-toggle-pwd]');
+      if (pwdBtn) {
+        var input = $(pwdBtn.dataset.togglePwd);
+        if (input) {
+          var isPwd = input.type === 'password';
+          input.type = isPwd ? 'text' : 'password';
+          pwdBtn.textContent = isPwd ? 'Ẩn' : 'Hiện';
+        }
+        return;
+      }
+
+      var closeBtn = e.target.closest('[data-close-modal]');
+      if (closeBtn) {
+        closeModal(closeBtn.dataset.closeModal);
+      }
+    });
+
+    $('btn-copy-creds').addEventListener('click', function() {
+      if (state.lastCredsText) copyText(state.lastCredsText);
+    });
+  }
+
+  document.addEventListener('DOMContentLoaded', bootstrap);
+})();
+</script>
