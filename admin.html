@@ -813,6 +813,7 @@ async function call(fn) {
   } else if (fn === 'adminExportExpiredJobs') {
     payload.pin = args[0] || state.adminAuth || 'GOOGLE_AUTH_ADMIN';
     payload.jobName = args[1] || '__ALL__';
+    payload.monthKey = args[2] || '';
   } else {
     payload.args = args;
   }
@@ -1961,20 +1962,30 @@ $('copyUnsubBtn').addEventListener('click', function () {
   copyToClipboard(text, '📋 Đã sao chép danh sách ' + list.length + (isPartyJob ? ' Đảng viên' : ' GV') + ' chưa làm!');
 });
 
-/* ---------- Xuất danh sách chưa nộp (công việc hết hạn) vào Sheet ---------- */
+/* ---------- Xuất danh sách chưa nộp (công việc hết hạn theo tháng) vào Sheet ---------- */
 if ($('exportSheetBtn')) {
   $('exportSheetBtn').addEventListener('click', async function () {
     if (!state.adminData) return;
+    var monthSel = $('jobMonthFilter');
+    var monthKey = monthSel ? monthSel.value : '';
+    if (!monthKey) {
+      showAlert('Vui lòng chọn một tháng cụ thể ở ô "📅 Tất cả các tháng" phía trên trước khi bấm Xuất Sheet hết hạn.', 'Chưa chọn tháng', false);
+      if (monthSel) monthSel.focus();
+      return;
+    }
+
+    var parts = monthKey.split('-');
+    var monthLabel = parts.length === 2 ? ('Tháng ' + parts[1] + '/' + parts[0]) : monthKey;
     var btn = $('exportSheetBtn');
     var origHtml = btn.innerHTML;
     btn.disabled = true;
     btn.textContent = 'Đang xuất…';
     try {
-      var res = await call('adminExportExpiredJobs', state.adminAuth || 'GOOGLE_AUTH_ADMIN', '__ALL__');
+      var res = await call('adminExportExpiredJobs', state.adminAuth || 'GOOGLE_AUTH_ADMIN', '__ALL__', monthKey);
       if (res && res.exportedJobsCount === 0) {
-        showAlert('Hiện tại chưa có công việc nào hết hạn (có cột Kết thúc nhỏ hơn thời điểm hiện tại) để xuất vào sheet TienDoCongViec.', 'Chưa có việc hết hạn', false);
+        showAlert('Trong ' + monthLabel + ' hiện chưa có công việc nào hết hạn (đã dọn dữ liệu cũ của tháng này trên sheet TienDoCongViec nếu có).', 'Chưa có việc hết hạn', false);
       } else {
-        showToast('✅ Đã cập nhật ' + (res ? res.totalRowsWritten : 0) + ' dòng chưa nộp của ' + (res ? res.exportedJobsCount : 0) + ' công việc hết hạn vào sheet TienDoCongViec!');
+        showToast('✅ Đã ghi đè ' + (res ? res.totalRowsWritten : 0) + ' dòng chưa nộp của ' + (res ? res.exportedJobsCount : 0) + ' công việc hết hạn (' + monthLabel + ') vào sheet TienDoCongViec!');
       }
     } catch (err) {
       var msg = err.message || String(err);
