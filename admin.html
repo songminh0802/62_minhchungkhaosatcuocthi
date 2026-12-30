@@ -1409,8 +1409,35 @@ function getJobMonthKey(job) {
   return dt.getFullYear() + '-' + padZero(dt.getMonth() + 1);
 }
 
+function getJobExecDateKey(job) {
+  if (!job) return '';
+  var dt = parseJobDateTime(job.startDate || job.endDate || '', false);
+  if (!dt) return '';
+  return dt.getFullYear() + '-' + padZero(dt.getMonth() + 1) + '-' + padZero(dt.getDate());
+}
+
+function getJobUpdatedMs(job) {
+  if (!job || !job.updatedAt) return 0;
+  var dt = parseJobDateTime(job.updatedAt, false);
+  return dt ? dt.getTime() : 0;
+}
+
+function compareJobsForAdminDesc(a, b) {
+  var da = getJobExecDateKey(a);
+  var db = getJobExecDateKey(b);
+  if (da !== db) {
+    if (!da) return 1;
+    if (!db) return -1;
+    return da > db ? -1 : 1;
+  }
+  var ua = getJobUpdatedMs(a);
+  var ub = getJobUpdatedMs(b);
+  if (ua !== ub) return ub - ua;
+  return (b.rowIndex || 0) - (a.rowIndex || 0);
+}
+
 function populateJobSelect(d, autoReloadIfHidden) {
-  var allJobs = d.jobs || [];
+  var allJobs = (d.jobs || []).slice().sort(compareJobsForAdminDesc);
   var monthSel = $('jobMonthFilter');
   var statusSel = $('jobStatusFilter');
   var currentMonth = monthSel ? monthSel.value : '';
