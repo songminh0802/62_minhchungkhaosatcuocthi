@@ -1058,7 +1058,8 @@ function onInit(d) {
       submittedJobs.push(j);
     } else {
       var dl = getJobDeadlineInfo(j, state.today);
-      if (dl.status === 'expired') {
+      var isUnlocked = Boolean(j.unlockedUntilMs && Date.now() <= j.unlockedUntilMs);
+      if (dl.status === 'expired' && !isUnlocked) {
         expiredJobs.push(j);
       } else {
         openJobs.push(j);
@@ -1098,7 +1099,10 @@ function onInit(d) {
         o.value = j.name;
         var dl = getJobDeadlineInfo(j, state.today);
         var partyTag = j.partyOnly ? '[Chi bộ] ' : '';
-        if (dl.status === 'today') {
+        var isUnlocked = Boolean(j.unlockedUntilMs && Date.now() <= j.unlockedUntilMs);
+        if (dl.status === 'expired' && isUnlocked) {
+          o.textContent = '🔓 [Mở tạm đến ' + (j.unlockedUntil || '').slice(11, 16) + '] ' + partyTag + j.name;
+        } else if (dl.status === 'today') {
           o.textContent = '⚡ [' + dl.shortLabel + '] ' + partyTag + j.name;
         } else if (dl.status === 'soon') {
           o.textContent = '🟡 [' + dl.shortLabel + '] ' + partyTag + j.name;
@@ -1641,20 +1645,34 @@ function onJobSelected(jobVal) {
     $('endDate').value = eDate;
 
     var dl = getJobDeadlineInfo(j, state.today);
+    var isUnlocked = Boolean(j.unlockedUntilMs && Date.now() <= j.unlockedUntilMs);
     var dBox = $('deadlineBox');
     var partyBadgeHtml = j.partyOnly
       ? '<span class="badge" style="background:#FCE8E6;color:#B31412;border:1px solid #FAD2CF;">🚩 Chỉ Chi bộ</span>'
       : '';
-    dBox.className = 'deadline-box ' + (dl.boxClass || 'active');
-    dBox.innerHTML =
-      '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:4px;">' +
-        '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-          '<span class="badge ' + dl.badgeClass + '">' + dl.icon + ' ' + dl.label + '</span>' +
-          partyBadgeHtml +
+    if (dl.status === 'expired' && isUnlocked) {
+      dBox.className = 'deadline-box active';
+      dBox.innerHTML =
+        '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:4px;">' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+            '<span class="badge badge-active">🔓 Tạm mở bổ sung đến ' + (j.unlockedUntil || '').slice(11, 16) + '</span>' +
+            partyBadgeHtml +
+          '</div>' +
+          '<span style="font-size:12px;opacity:.85;">Hạn gốc: <b>' + (j.endDate ? formatVN(j.endDate) : 'Không có') + '</b></span>' +
         '</div>' +
-        '<span style="font-size:12px;opacity:.85;">Hạn chót: <b>' + (j.endDate ? formatVN(j.endDate) : 'Không có') + '</b></span>' +
-      '</div>' +
-      '<div>' + dl.hint + '</div>';
+        '<div>Admin đã tạm mở quyền nộp bổ sung cho Thầy/Cô đến <b>' + (j.unlockedUntil || '') + '</b>. Vui lòng hoàn tất gửi ảnh trước thời điểm này.</div>';
+    } else {
+      dBox.className = 'deadline-box ' + (dl.boxClass || 'active');
+      dBox.innerHTML =
+        '<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:4px;">' +
+          '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+            '<span class="badge ' + dl.badgeClass + '">' + dl.icon + ' ' + dl.label + '</span>' +
+            partyBadgeHtml +
+          '</div>' +
+          '<span style="font-size:12px;opacity:.85;">Hạn chót: <b>' + (j.endDate ? formatVN(j.endDate) : 'Không có') + '</b></span>' +
+        '</div>' +
+        '<div>' + dl.hint + '</div>';
+    }
     dBox.style.display = 'block';
 
     var sendBtn = $('sendBtn');
@@ -1667,7 +1685,7 @@ function onJobSelected(jobVal) {
       sendBtn.style.cursor = 'not-allowed';
       sendBtn.textContent = '✅ Đã nộp công việc này rồi';
       if (addBtn) { addBtn.disabled = true; addBtn.style.opacity = '0.5'; addBtn.style.cursor = 'not-allowed'; }
-    } else if (dl.status === 'expired') {
+    } else if (dl.status === 'expired' && !isUnlocked) {
       sendBtn.disabled = true;
       sendBtn.style.opacity = '0.6';
       sendBtn.style.cursor = 'not-allowed';
@@ -1677,7 +1695,7 @@ function onJobSelected(jobVal) {
       sendBtn.disabled = false;
       sendBtn.style.opacity = '';
       sendBtn.style.cursor = '';
-      sendBtn.textContent = 'Nộp minh chứng';
+      sendBtn.textContent = (dl.status === 'expired' && isUnlocked) ? 'Gửi minh chứng bổ sung' : 'Nộp minh chứng';
       if (addBtn) { addBtn.disabled = false; addBtn.style.opacity = ''; addBtn.style.cursor = ''; }
     }
   } else {
