@@ -1420,6 +1420,10 @@ function compress(file) {
   });
 }
 
+function isJobTempUnlocked(j) {
+  return Boolean(j && j.unlockedUntilMs && Date.now() <= j.unlockedUntilMs);
+}
+
 $('addBtn').addEventListener('click', function () {
   var job = $('job').value;
   if (job) {
@@ -1428,7 +1432,7 @@ $('addBtn').addEventListener('click', function () {
     });
     if (jobObj) {
       var checkDl = getJobDeadlineInfo(jobObj, state.today);
-      if (checkDl.status === 'expired') {
+      if (checkDl.status === 'expired' && !isJobTempUnlocked(jobObj)) {
         showErr('Công việc "' + jobObj.name + '" đã hết hạn nộp. Hệ thống đã khóa nhận minh chứng!', 'Công việc đã hết hạn');
         return;
       }
@@ -1466,7 +1470,7 @@ window.addEventListener('paste', async function (e) {
     });
     if (jobObj) {
       var checkDl = getJobDeadlineInfo(jobObj, state.today);
-      if (checkDl.status === 'expired') {
+      if (checkDl.status === 'expired' && !isJobTempUnlocked(jobObj)) {
         showErr('Công việc "' + jobObj.name + '" đã hết hạn nộp. Hệ thống không nhận thêm ảnh!', 'Công việc đã hết hạn');
         return;
       }
@@ -1760,7 +1764,7 @@ $('sendBtn').addEventListener('click', async function () {
     if (checkDl.status === 'upcoming') {
       return showErr('Công việc "' + job + '" chưa đến thời gian mở (' + checkDl.label + ').\n\nThầy/Cô vui lòng quay lại sau khi công việc chính thức mở!', 'Chưa đến giờ mở');
     }
-    if (checkDl.status === 'expired') {
+    if (checkDl.status === 'expired' && !isJobTempUnlocked(jobObj)) {
       return showErr('Công việc "' + job + '" đã hết hạn nộp vào ' + (jobObj.endDate ? formatVN(jobObj.endDate) : '') + '.\n\n📌 Hệ thống đã đóng nhận minh chứng cho công việc này. Kính nhờ Thầy/Cô liên hệ BGH nếu cần gia hạn!', 'Công việc đã hết hạn');
     }
   }
